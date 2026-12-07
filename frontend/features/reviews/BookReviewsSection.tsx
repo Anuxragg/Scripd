@@ -902,9 +902,9 @@ export function BookReviewsSection({
 
                 const isAuthor = Boolean(
                   (user && review.author.username.toLowerCase() === user.username.toLowerCase()) ||
-                  review.author.username === "You" ||
-                  review.author.username.toLowerCase() ===
-                    currentUsername.replace("@", "").toLowerCase(),
+                    review.author.username === "You" ||
+                    review.author.username.toLowerCase() ===
+                      currentUsername.replace("@", "").toLowerCase(),
                 );
 
                 const isEditingThis = editingReviewId === review.id;

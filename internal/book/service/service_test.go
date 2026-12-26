@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +97,7 @@ func TestGetByIDRejectsMalformedIdentifierAndMapsMissingBooks(t *testing.T) {
 }
 
 type stubProvider struct {
+	mu     sync.Mutex
 	result book.ProviderSearch
 	err    error
 	calls  int
@@ -105,12 +107,15 @@ type stubProvider struct {
 }
 
 func (s *stubProvider) Search(_ context.Context, query string, page, limit int) (book.ProviderSearch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls++
 	s.query, s.page, s.limit = query, page, limit
 	return s.result, s.err
 }
 
 type stubRepository struct {
+	mu         sync.Mutex
 	upserted   book.Book
 	imports    []book.ImportedBook
 	localBooks []book.Book
@@ -122,8 +127,22 @@ type stubRepository struct {
 }
 
 func (s *stubRepository) Upsert(_ context.Context, imported book.ImportedBook) (book.Book, error) {
+	s.mu.Lock()
 	s.imports = append(s.imports, imported)
-	return s.upserted, nil
+	s.mu.Unlock()
+	if s.upserted.ID != "" {
+		return s.upserted, nil
+	}
+	return book.Book{
+		ID:             imported.Title,
+		OpenLibraryKey: imported.OpenLibraryKey,
+		ISBN13:         imported.ISBN13,
+		Title:          imported.Title,
+		Authors:        imported.Authors,
+		CoverURL:       imported.CoverURL,
+		PublishedYear:  imported.PublishedYear,
+		Description:    imported.Description,
+	}, nil
 }
 
 func (s *stubRepository) SearchLocal(_ context.Context, query string, _, _ int) ([]book.Book, int, error) {
@@ -134,4 +153,136 @@ func (s *stubRepository) SearchLocal(_ context.Context, query string, _, _ int) 
 func (s *stubRepository) GetByID(context.Context, string) (book.Book, error) {
 	s.getCalls++
 	return s.getResult, s.getErr
+}
+
+type stubAppleProvider struct {
+	paidCalls int
+}
+
+func (s *stubAppleProvider) FetchChart(_ context.Context, chartType string, _ int) ([]book.ImportedBook, error) {
+	cover := "https://is1-ssl.mzstatic.com/image/thumb/cover.jpg"
+	yearCurrent := time.Now().Year()
+	if chartType == "top-paid" {
+		s.paidCalls++
+		return []book.ImportedBook{
+			{Title: "Shared Bestseller", Authors: []string{"Writer One"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Chart Hit Two", Authors: []string{"Writer Two"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Chart Hit Three", Authors: []string{"Writer Three"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Chart Hit Four", Authors: []string{"Writer Four"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Chart Hit Five", Authors: []string{"Writer Five"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Chart Hit Six", Authors: []string{"Writer Six"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+		}, nil
+	}
+	return []book.ImportedBook{
+		{Title: "Shared Bestseller", Authors: []string{"Writer One"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+		{Title: "SciFi Free Hit", Authors: []string{"Genre Writer"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Sci-Fi & Fantasy"}},
+		{Title: "Mystery Free Hit", Authors: []string{"Genre Writer"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Mysteries & Thrillers"}},
+		{Title: "Literary Free Hit", Authors: []string{"Genre Writer"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Fiction & Literature"}},
+		{Title: "Romance Free Hit", Authors: []string{"Genre Writer"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Romance"}},
+	}, nil
+}
+
+type stubGoogleCatalog struct{}
+
+func (s *stubGoogleCatalog) SearchCatalog(_ context.Context, query, _ string, _ int) ([]book.ImportedBook, error) {
+	cover := "https://books.google.com/cover.jpg"
+	yearCurrent := time.Now().Year()
+	switch query {
+	case "subject:fiction":
+		return []book.ImportedBook{
+			{Title: "Shared Bestseller: Deluxe Edition", Authors: []string{"Writer One"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Newest Fiction", Authors: []string{"Writer Four"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+		}, nil
+	case "subject:fiction bestseller":
+		return []book.ImportedBook{
+			{Title: "Editor Pick One", Authors: []string{"Editor Author"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Editor Pick Two", Authors: []string{"Editor Author"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Editor Pick Three", Authors: []string{"Editor Author"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Editor Pick Four", Authors: []string{"Editor Author"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+			{Title: "Editor Pick Five", Authors: []string{"Editor Author"}, CoverURL: &cover, PublishedYear: &yearCurrent},
+		}, nil
+	case `subject:"science fiction" OR subject:fantasy`:
+		return []book.ImportedBook{
+			{Title: "Shared Bestseller", Authors: []string{"Writer One"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Science Fiction"}},
+			{Title: "SciFi Odyssey", Authors: []string{"Writer Five"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Science Fiction"}},
+		}, nil
+	case "subject:mystery OR subject:thriller":
+		return []book.ImportedBook{
+			{Title: "Midnight Clue", Authors: []string{"Mystery Author"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Mystery"}},
+		}, nil
+	case `subject:"historical fiction" OR subject:"literary"`:
+		return []book.ImportedBook{
+			{Title: "Quiet Echoes", Authors: []string{"Literary Author"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Fiction"}},
+		}, nil
+	case "subject:romance":
+		return []book.ImportedBook{
+			{Title: "Summer Letters", Authors: []string{"Romance Author"}, CoverURL: &cover, PublishedYear: &yearCurrent, Genres: []string{"Romance"}},
+		}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func TestDiscoverDeduplicatesAcrossSectionsAndCachesResults(t *testing.T) {
+	apple := &stubAppleProvider{}
+	cover := "https://covers.openlibrary.org/b/id/100-L.jpg"
+	ol := &stubProvider{
+		result: book.ProviderSearch{
+			Books: []book.ImportedBook{
+				{OpenLibraryKey: "OL1W", Title: "Shared Bestseller", Authors: []string{"Writer One"}, CoverURL: &cover},
+				{OpenLibraryKey: "OL2W", Title: "OL Unique Book", Authors: []string{"Writer Six"}, CoverURL: &cover},
+			},
+		},
+	}
+	repo := &stubRepository{}
+	svc := New(ol, repo, &stubDescAndGoogleCatalog{})
+	svc.SetAppleBooks(apple)
+
+	first, err := svc.Discover(context.Background())
+	require.NoError(t, err)
+	require.Len(t, first.TalkOfTheTown, 8)
+	require.Len(t, first.EditorsPick, 5)
+	require.NotEmpty(t, first.SciFiFantasy)
+	require.NotEmpty(t, first.MysteryThriller)
+	require.NotEmpty(t, first.LiteraryFiction)
+	require.NotEmpty(t, first.RomanceClassics)
+
+	hasTitle := func(list []book.Book, target string) bool {
+		for _, item := range list {
+			if item.Title == target {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, hasTitle(first.SciFiFantasy, "SciFi Odyssey"))
+	require.True(t, hasTitle(first.MysteryThriller, "Mystery Free Hit"))
+	require.True(t, hasTitle(first.LiteraryFiction, "Literary Free Hit"))
+	require.True(t, hasTitle(first.RomanceClassics, "Romance Free Hit"))
+
+	seenTitles := make(map[string]struct{})
+	for _, list := range [][]book.Book{
+		first.TalkOfTheTown, first.EditorsPick, first.SciFiFantasy,
+		first.MysteryThriller, first.LiteraryFiction, first.RomanceClassics,
+	} {
+		for _, b := range list {
+			key := normalizeDiscoverBaseTitle(b.Title)
+			_, dup := seenTitles[key]
+			require.False(t, dup, "duplicate book found across sections: %s", b.Title)
+			seenTitles[key] = struct{}{}
+		}
+	}
+
+	// Second call must hit cache instead of querying Apple again
+	_, err = svc.Discover(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, apple.paidCalls)
+}
+
+type stubDescAndGoogleCatalog struct {
+	stubGoogleCatalog
+}
+
+func (s *stubDescAndGoogleCatalog) Lookup(context.Context, book.DescriptionLookup) (book.DescriptionResult, error) {
+	return book.DescriptionResult{}, nil
 }

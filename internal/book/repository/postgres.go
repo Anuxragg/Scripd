@@ -27,9 +27,9 @@ const bookColumns = `id, COALESCE(open_library_key, ''), isbn13, title, subtitle
 const upsertBookSQL = `
 INSERT INTO books (
     open_library_key, isbn13, title, subtitle, authors, cover_url, published_year,
-    raw_metadata, metadata_synced_at
+    description, raw_metadata, metadata_synced_at
 )
-VALUES ($1, NULLIF($2, ''), $3, NULLIF($4, ''), $5, NULLIF($6, ''), $7, $8::jsonb, now())
+VALUES (NULLIF($1, ''), NULLIF($2, ''), $3, NULLIF($4, ''), $5, NULLIF($6, ''), $7, NULLIF($8, ''), $9::jsonb, now())
 ON CONFLICT (open_library_key) WHERE open_library_key IS NOT NULL
 DO UPDATE SET
     isbn13 = COALESCE(books.isbn13, EXCLUDED.isbn13),
@@ -38,22 +38,33 @@ DO UPDATE SET
     authors = CASE WHEN cardinality(EXCLUDED.authors) > 0 THEN EXCLUDED.authors ELSE books.authors END,
     cover_url = COALESCE(EXCLUDED.cover_url, books.cover_url),
     published_year = COALESCE(EXCLUDED.published_year, books.published_year),
+    description = COALESCE(books.description, EXCLUDED.description),
     raw_metadata = EXCLUDED.raw_metadata,
     metadata_synced_at = now(),
     updated_at = now()
 RETURNING ` + bookColumns
 
+const insertExternalBookSQL = `
+INSERT INTO books (
+    open_library_key, isbn13, title, subtitle, authors, cover_url, published_year,
+    description, raw_metadata, metadata_synced_at
+)
+VALUES (NULL, NULLIF($1, ''), $2, NULLIF($3, ''), $4, NULLIF($5, ''), $6, NULLIF($7, ''), $8::jsonb, now())
+RETURNING ` + bookColumns
+
 func (p *Postgres) Upsert(ctx context.Context, imported book.ImportedBook) (book.Book, error) {
-	var isbn13 string
+	var isbn13, subtitle, coverURL, description string
 	if imported.ISBN13 != nil {
 		isbn13 = *imported.ISBN13
 	}
-	var subtitle, coverURL string
 	if imported.Subtitle != nil {
 		subtitle = *imported.Subtitle
 	}
 	if imported.CoverURL != nil {
 		coverURL = *imported.CoverURL
+	}
+	if imported.Description != nil {
+		description = *imported.Description
 	}
 	var publishedYear any
 	if imported.PublishedYear != nil {
@@ -68,7 +79,11 @@ func (p *Postgres) Upsert(ctx context.Context, imported book.ImportedBook) (book
 		authors = []string{}
 	}
 
-	result, err := p.upsert(ctx, imported, authors, isbn13, subtitle, coverURL, publishedYear, metadata)
+	if imported.OpenLibraryKey == "" {
+		return p.upsertExternal(ctx, imported.Title, subtitle, authors, isbn13, coverURL, publishedYear, description, metadata)
+	}
+
+	result, err := p.upsert(ctx, imported, authors, isbn13, subtitle, coverURL, publishedYear, description, metadata)
 	if err == nil {
 		return result, nil
 	}
@@ -79,20 +94,76 @@ func (p *Postgres) Upsert(ctx context.Context, imported book.ImportedBook) (book
 
 	// An ISBN can refer to an edition that Open Library associates with another work.
 	// The work key remains canonical, so retry the import without that edition-level identifier.
-	result, err = p.upsert(ctx, imported, authors, "", subtitle, coverURL, publishedYear, metadata)
+	result, err = p.upsert(ctx, imported, authors, "", subtitle, coverURL, publishedYear, description, metadata)
 	if err != nil {
 		return book.Book{}, fmt.Errorf("upsert book without conflicting ISBN: %w", err)
 	}
 	return result, nil
 }
 
-func (p *Postgres) upsert(ctx context.Context, imported book.ImportedBook, authors []string, isbn13, subtitle, coverURL string, publishedYear any, metadata []byte) (book.Book, error) {
+func (p *Postgres) upsert(ctx context.Context, imported book.ImportedBook, authors []string, isbn13, subtitle, coverURL string, publishedYear any, description string, metadata []byte) (book.Book, error) {
 	var result book.Book
 	err := scanBook(p.pool.QueryRow(ctx, upsertBookSQL,
 		imported.OpenLibraryKey, isbn13, imported.Title, subtitle, authors,
-		coverURL, publishedYear, metadata,
+		coverURL, publishedYear, description, metadata,
 	), &result)
 	return result, err
+}
+
+func (p *Postgres) upsertExternal(ctx context.Context, title, subtitle string, authors []string, isbn13, coverURL string, publishedYear any, description string, metadata []byte) (book.Book, error) {
+	var existingID string
+	if isbn13 != "" {
+		err := p.pool.QueryRow(ctx, `SELECT id::text FROM books WHERE isbn13 = $1 LIMIT 1`, isbn13).Scan(&existingID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return book.Book{}, fmt.Errorf("find external book by ISBN: %w", err)
+		}
+	}
+	if existingID == "" {
+		err := p.pool.QueryRow(ctx, `SELECT id::text FROM books WHERE lower(title) = lower($1) AND authors = $2 LIMIT 1`, title, authors).Scan(&existingID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return book.Book{}, fmt.Errorf("find external book by title: %w", err)
+		}
+	}
+	if existingID != "" {
+		return p.updateExternalRow(ctx, existingID, coverURL, publishedYear, description, isbn13)
+	}
+
+	var inserted book.Book
+	err := scanBook(p.pool.QueryRow(ctx, insertExternalBookSQL,
+		isbn13, title, subtitle, authors, coverURL, publishedYear, description, metadata,
+	), &inserted)
+	if err != nil {
+		// Handle concurrent insert on isbn13 cleanly under production load.
+		var postgresError *pgconn.PgError
+		if isbn13 != "" && errors.As(err, &postgresError) && postgresError.Code == "23505" && postgresError.ConstraintName == "books_isbn13_unique" {
+			var racedID string
+			if lookupErr := p.pool.QueryRow(ctx, `SELECT id::text FROM books WHERE isbn13 = $1 LIMIT 1`, isbn13).Scan(&racedID); lookupErr == nil && racedID != "" {
+				return p.updateExternalRow(ctx, racedID, coverURL, publishedYear, description, isbn13)
+			}
+		}
+		return book.Book{}, fmt.Errorf("insert external book: %w", err)
+	}
+	return inserted, nil
+}
+
+func (p *Postgres) updateExternalRow(ctx context.Context, id, coverURL string, publishedYear any, description, isbn13 string) (book.Book, error) {
+	var updated book.Book
+	err := scanBook(p.pool.QueryRow(ctx, `
+		UPDATE books
+		SET cover_url = COALESCE(NULLIF($2, ''), cover_url),
+		    published_year = COALESCE($3, published_year),
+		    description = COALESCE(description, NULLIF($4, '')),
+		    isbn13 = COALESCE(isbn13, NULLIF($5, '')),
+		    metadata_synced_at = now(),
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+bookColumns,
+		id, coverURL, publishedYear, description, isbn13,
+	), &updated)
+	if err != nil {
+		return book.Book{}, fmt.Errorf("update external book: %w", err)
+	}
+	return updated, nil
 }
 
 func (p *Postgres) SearchLocal(ctx context.Context, query string, page, limit int) ([]book.Book, int, error) {
@@ -229,7 +300,7 @@ func scanBook(row rowScanner, result *book.Book) error {
 	if result.Authors == nil {
 		result.Authors = []string{}
 	}
-	if result.OpenLibraryKey != "" {
+	if strings.HasPrefix(result.OpenLibraryKey, "OL") {
 		result.OpenLibraryURL = "https://openlibrary.org/works/" + result.OpenLibraryKey
 	}
 	return nil

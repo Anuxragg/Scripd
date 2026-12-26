@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,6 +118,84 @@ func (p *GoogleBooks) LookupCover(ctx context.Context, lookup book.DescriptionLo
 	return "", book.ErrCoverUnavailable
 }
 
+// SearchCatalog searches Google Books volumes for discovery/genre curation.
+func (p *GoogleBooks) SearchCatalog(ctx context.Context, query, orderBy string, limit int) ([]book.ImportedBook, error) {
+	if p.apiKey == "" {
+		return nil, book.ErrDescriptionUnavailable
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 40 {
+		limit = 40
+	}
+	if orderBy != "newest" && orderBy != "relevance" {
+		orderBy = "relevance"
+	}
+
+	volumes, err := p.fetchVolumes(ctx, strings.TrimSpace(query), orderBy, "en", limit)
+	if err != nil {
+		return nil, err
+	}
+
+	books := make([]book.ImportedBook, 0, len(volumes))
+	for _, item := range volumes {
+		title := cleanText(item.VolumeInfo.Title)
+		if !isCleanCatalogTitle(title) {
+			continue
+		}
+		authors := cleanAuthors(item.VolumeInfo.Authors)
+		if len(authors) == 0 {
+			continue
+		}
+		coverURL := googleVolumeCover(item)
+		if coverURL == "" {
+			continue
+		}
+
+		var isbn13 *string
+		if extracted := firstISBN13(item.VolumeInfo.IndustryIdentifiers); extracted != "" {
+			isbn13 = &extracted
+		}
+
+		var publishedYear *int
+		if match := appleYearPattern.FindStringSubmatch(item.VolumeInfo.PublishedDate); len(match) == 2 {
+			if parsed, convErr := strconv.Atoi(match[1]); convErr == nil {
+				publishedYear = &parsed
+			}
+		}
+
+		var descPtr *string
+		if desc := cleanDescription(item.VolumeInfo.Description); desc != "" {
+			descPtr = &desc
+		}
+
+		if isbn13 == nil && descPtr == nil {
+			continue
+		}
+
+		genres := cleanAuthors(item.VolumeInfo.Categories)
+
+		raw, _ := json.Marshal(map[string]any{
+			"source":         "google_books",
+			"published_date": item.VolumeInfo.PublishedDate,
+			"categories":     genres,
+		})
+
+		books = append(books, book.ImportedBook{
+			ISBN13:        isbn13,
+			Title:         title,
+			Authors:       authors,
+			CoverURL:      &coverURL,
+			PublishedYear: publishedYear,
+			Description:   descPtr,
+			Genres:        genres,
+			RawMetadata:   raw,
+		})
+	}
+	return books, nil
+}
+
 func googleVolumeCover(item googleVolume) string {
 	for _, candidate := range []string{
 		item.VolumeInfo.ImageLinks.ExtraLarge,
@@ -134,14 +213,24 @@ func googleVolumeCover(item googleVolume) string {
 }
 
 func (p *GoogleBooks) search(ctx context.Context, query string) ([]googleVolume, error) {
+	return p.fetchVolumes(ctx, query, "", "", 5)
+}
+
+func (p *GoogleBooks) fetchVolumes(ctx context.Context, query, orderBy, langRestrict string, maxResults int) ([]googleVolume, error) {
 	endpoint, err := url.Parse(googleBooksEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("parse Google Books endpoint: %w", err)
 	}
 	values := endpoint.Query()
 	values.Set("q", query)
-	values.Set("maxResults", "5")
+	values.Set("maxResults", strconv.Itoa(maxResults))
 	values.Set("printType", "books")
+	if orderBy != "" {
+		values.Set("orderBy", orderBy)
+	}
+	if langRestrict != "" {
+		values.Set("langRestrict", langRestrict)
+	}
 	values.Set("key", p.apiKey)
 	endpoint.RawQuery = values.Encode()
 
@@ -177,6 +266,8 @@ type googleVolume struct {
 type googleVolumeInfo struct {
 	Title               string                     `json:"title"`
 	Authors             []string                   `json:"authors"`
+	PublishedDate       string                     `json:"publishedDate"`
+	Categories          []string                   `json:"categories"`
 	Description         string                     `json:"description"`
 	IndustryIdentifiers []googleIndustryIdentifier `json:"industryIdentifiers"`
 	ImageLinks          googleImageLinks           `json:"imageLinks"`
@@ -313,4 +404,40 @@ func cleanDescription(value string) string {
 		value = string(runes[:20000])
 	}
 	return value
+}
+
+func cleanAuthors(raw []string) []string {
+	authors := make([]string, 0, len(raw))
+	for _, a := range raw {
+		if cleaned := cleanText(a); cleaned != "" {
+			authors = append(authors, cleaned)
+		}
+	}
+	return authors
+}
+
+func isCleanCatalogTitle(title string) bool {
+	if title == "" || len([]rune(title)) > 85 {
+		return false
+	}
+	lower := strings.ToLower(title)
+	for _, noise := range []string{"summary of ", "study guide", "workbook for ", "trivia on ", "analysis of "} {
+		if strings.Contains(lower, noise) {
+			return false
+		}
+	}
+	return true
+}
+
+func firstISBN13(identifiers []googleIndustryIdentifier) string {
+	for _, identifier := range identifiers {
+		candidate := normalizeISBNIdentifier(identifier.Identifier)
+		if len(candidate) == 13 && normalizeISBN(candidate) == candidate {
+			return candidate
+		}
+		if converted := isbn13FromISBN10(candidate); len(converted) == 13 {
+			return converted
+		}
+	}
+	return ""
 }

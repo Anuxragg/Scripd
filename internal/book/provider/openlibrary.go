@@ -51,6 +51,11 @@ func NewOpenLibrary(client *http.Client, endpoint string) *OpenLibrary {
 
 // Search queries Open Library for works matching query.
 func (p *OpenLibrary) Search(ctx context.Context, query string, page, limit int) (book.ProviderSearch, error) {
+	return p.SearchWithSort(ctx, query, "", page, limit)
+}
+
+// SearchWithSort queries Open Library with an optional Solr sort order (such as "readinglog").
+func (p *OpenLibrary) SearchWithSort(ctx context.Context, query, sortBy string, page, limit int) (book.ProviderSearch, error) {
 	select {
 	case p.requests <- struct{}{}:
 		defer func() { <-p.requests }()
@@ -69,6 +74,9 @@ func (p *OpenLibrary) Search(ctx context.Context, query string, page, limit int)
 	parameters.Set("q", escapeSolrQuery(query))
 	parameters.Set("page", strconv.Itoa(page))
 	parameters.Set("limit", strconv.Itoa(limit))
+	if sortBy = strings.TrimSpace(sortBy); sortBy != "" {
+		parameters.Set("sort", sortBy)
+	}
 	parameters.Set("fields", "key,title,subtitle,author_name,first_publish_year,cover_i,isbn")
 	parsedURL.RawQuery = parameters.Encode()
 

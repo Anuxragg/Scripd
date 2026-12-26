@@ -31,7 +31,10 @@ export function GoogleLoginButton({ mode = "signin", onSuccess }: GoogleLoginBut
   const [scriptLoaded, setScriptLoaded] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const googleClientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+  const googleClientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID?.trim().replace(
+    /^["']|["']$/g,
+    "",
+  );
 
   const handleCredentialResponse = useCallback(
     async (response: { credential?: string }) => {
@@ -58,32 +61,58 @@ export function GoogleLoginButton({ mode = "signin", onSuccess }: GoogleLoginBut
   );
 
   useEffect(() => {
-    if (!scriptLoaded || !googleClientId || !buttonRef.current || !window.google?.accounts?.id) {
+    if (!googleClientId || !buttonRef.current) {
       return;
     }
 
-    try {
-      window.google.accounts.id.initialize({
-        client_id: googleClientId,
-        callback: handleCredentialResponse,
-        auto_select: false,
-        cancel_on_tap_outside: true,
-      });
+    let cancelled = false;
+    let pollTimer: number | undefined;
 
-      // Clear any prior rendered button children before re-rendering
-      buttonRef.current.innerHTML = "";
-      window.google.accounts.id.renderButton(buttonRef.current, {
-        type: "standard",
-        theme: "filled_black",
-        size: "large",
-        text: mode === "signup" ? "signup_with" : "continue_with",
-        shape: "rectangular",
-        logo_alignment: "left",
-        width: 320,
-      });
-    } catch {
-      // Ignore Google Identity script re-init warnings
+    function renderGoogleButton() {
+      if (cancelled || !buttonRef.current || !window.google?.accounts?.id) {
+        return false;
+      }
+      try {
+        window.google.accounts.id.initialize({
+          client_id: googleClientId,
+          callback: handleCredentialResponse,
+          auto_select: false,
+          cancel_on_tap_outside: true,
+        });
+
+        // Clear any prior rendered button children before re-rendering
+        buttonRef.current.innerHTML = "";
+        window.google.accounts.id.renderButton(buttonRef.current, {
+          type: "standard",
+          theme: "filled_black",
+          size: "large",
+          text: mode === "signup" ? "signup_with" : "continue_with",
+          shape: "rectangular",
+          logo_alignment: "left",
+          width: 320,
+        });
+        return true;
+      } catch {
+        // Ignore Google Identity script re-init warnings
+        return false;
+      }
     }
+
+    if (!renderGoogleButton()) {
+      pollTimer = window.setInterval(() => {
+        if (renderGoogleButton() && pollTimer !== undefined) {
+          window.clearInterval(pollTimer);
+          pollTimer = undefined;
+        }
+      }, 150);
+    }
+
+    return () => {
+      cancelled = true;
+      if (pollTimer !== undefined) {
+        window.clearInterval(pollTimer);
+      }
+    };
   }, [scriptLoaded, googleClientId, mode, handleCredentialResponse]);
 
   return (
@@ -92,6 +121,7 @@ export function GoogleLoginButton({ mode = "signin", onSuccess }: GoogleLoginBut
         src="https://accounts.google.com/gsi/client"
         strategy="afterInteractive"
         onLoad={() => setScriptLoaded(true)}
+        onReady={() => setScriptLoaded(true)}
       />
 
       {googleClientId ? (

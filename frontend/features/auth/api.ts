@@ -115,6 +115,18 @@ export function checkUsernameAvailability(
   ).then((response) => response.data);
 }
 
+export function checkEmailAvailability(
+  email: string,
+  signal?: AbortSignal,
+): Promise<{ available: boolean }> {
+  const query = new URLSearchParams({ email });
+  return apiRequest(
+    `/api/v1/auth/email-availability?${query.toString()}`,
+    usernameAvailabilityResponseSchema,
+    { signal },
+  ).then((response) => response.data);
+}
+
 export function login(input: LoginInput): Promise<Profile> {
   return apiRequest("/api/v1/auth/login", profileResponseSchema, jsonRequest(input)).then(
     (response) => response.data,

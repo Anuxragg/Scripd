@@ -6,7 +6,8 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useCurrentUser, useLogout } from "@/features/auth/hooks";
 import { useFeed } from "@/features/feed/hooks";
-import { useProfile } from "@/features/profile/hooks";
+import { useFollowers, useProfile } from "@/features/profile/hooks";
+import { useClientStorage } from "@/lib/useClientStorage";
 
 interface NotificationItem {
   id: string;
@@ -19,6 +20,7 @@ interface NotificationItem {
   content: string;
   targetUrl: string;
   createdAt: string;
+  timestamp: number;
 }
 
 function formatTimeAgo(dateString: string): string {
@@ -36,7 +38,13 @@ function formatTimeAgo(dateString: string): string {
   }
 }
 
-export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
+export function SiteHeader({
+  theme = "light",
+  containerClassName,
+}: {
+  theme?: "dark" | "light";
+  containerClassName?: string;
+}) {
   const userQuery = useCurrentUser();
   const logoutMutation = useLogout();
   const router = useRouter();
@@ -59,13 +67,31 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
   const browseMenuRef = useRef<HTMLDivElement>(null);
 
   const feedQuery = useFeed(10);
+  const followersQuery = useFollowers(profile?.username ?? "", Boolean(profile?.username));
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationTab, setNotificationTab] = useState<"all" | "updates" | "activity">("all");
-  const [readIds, setReadIds] = useState<string[]>([]);
+  const readNotificationsKey = `scripd_notifications_read_${profile?.username?.toLowerCase() ?? "guest"}`;
+  const [readIds, setReadIds] = useClientStorage<string[]>(readNotificationsKey, []);
   const notificationsRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
 
-  // Derive real notifications from actual feed activity
+  // Derive notifications from followers + followed-user reading activity
+  const followerItems = profile && followersQuery.data ? followersQuery.data : [];
+
+  const followNotifications: NotificationItem[] = followerItems.map((follower) => ({
+    id: `follow-${follower.id}-${follower.followed_at}`,
+    type: "follow",
+    user: {
+      username: follower.username,
+      display_name: follower.display_name || follower.username,
+      avatar_url: follower.avatar_url || undefined,
+    },
+    content: "started following you",
+    targetUrl: `/u/${follower.username}`,
+    createdAt: formatTimeAgo(follower.followed_at),
+    timestamp: new Date(follower.followed_at).getTime() || 0,
+  }));
+
   const feedItems =
     profile && feedQuery.data ? feedQuery.data.pages.flatMap((page) => page.items) : [];
 
@@ -92,11 +118,13 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
       content: actionText,
       targetUrl: `/books/${item.book.id}`,
       createdAt: formatTimeAgo(item.created_at),
+      timestamp: new Date(item.created_at).getTime() || 0,
     };
   });
 
-  // Real notifications list (empty when no user interactions/follows exist)
-  const allNotifications = activityNotifications;
+  const allNotifications = [...followNotifications, ...activityNotifications].sort(
+    (a, b) => b.timestamp - a.timestamp,
+  );
   const filteredNotifications = allNotifications.filter((n) => {
     if (notificationTab === "updates")
       return n.type === "like" || n.type === "follow" || n.type === "comment";
@@ -111,9 +139,7 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
   }
 
   function markAsRead(id: string) {
-    if (!readIds.includes(id)) {
-      setReadIds((prev) => [...prev, id]);
-    }
+    setReadIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
   }
 
   useEffect(() => {
@@ -147,12 +173,18 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
     const displayName = profile?.display_name || profile?.username || "ANUXRAG";
 
     return (
-      <header className="sticky top-0 z-50 w-full border-b border-[#2c3440] bg-[#14181c]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-4xl items-center justify-between px-4 sm:px-6">
+      <header className="sticky top-0 z-50 w-full border-b border-white/10 bg-[#080808]/90 backdrop-blur-md">
+        <div
+          className={`mx-auto flex h-14 items-center justify-between ${
+            containerClassName ?? "max-w-4xl px-4 sm:px-6"
+          }`}
+        >
           {/* Letterboxd-style 3-circle logo + Scripd Wordmark */}
           <Link
             href="/"
-            className="-ml-2 flex items-center gap-2.5 text-white transition hover:opacity-90 sm:-ml-3"
+            className={`${
+              containerClassName ? "" : "-ml-2 sm:-ml-3 "
+            }flex items-center gap-2.5 text-white transition hover:opacity-90`}
             aria-label="Scripd home"
           >
             <div className="flex -space-x-1.5 items-center" aria-hidden="true">
@@ -324,7 +356,7 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
                 </button>
 
                 {notificationsOpen && (
-                  <div className="absolute left-1/2 -translate-x-1/2 top-10 w-85 sm:w-95 max-w-[calc(100vw-2rem)] rounded-2xl border border-[#262c36] bg-[#12141a]/95 backdrop-blur-xl shadow-2xl z-50 overflow-hidden">
+                  <div className="absolute left-1/2 -translate-x-1/2 top-10 w-85 sm:w-95 max-w-[calc(100vw-2rem)] rounded-2xl border border-[#262c36] bg-[#12141a]/95 backdrop-blur-xl shadow-2xl z-50 overflow-hidden normal-case tracking-normal">
                     {/* Header */}
                     <div className="flex items-center justify-between px-5 pt-4 pb-2.5">
                       <h3 className="text-base font-bold text-white tracking-tight">
@@ -390,9 +422,9 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
                     </div>
 
                     {/* Content Area */}
-                    <div className="min-h-65 flex flex-col justify-center overflow-y-auto scrollbar-thin">
+                    <div className="max-h-96 overflow-y-auto scrollbar-thin">
                       {filteredNotifications.length === 0 ? (
-                        <div className="flex flex-1 flex-col items-center justify-center py-12 px-6 text-center">
+                        <div className="flex min-h-65 flex-col items-center justify-center py-8 px-6 text-center">
                           <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#1b2028] text-[#678] mb-4">
                             <svg
                               className="h-8 w-8"
@@ -645,15 +677,18 @@ export function SiteHeader({ theme = "light" }: { theme?: "dark" | "light" }) {
                   )}
                 </div>
               ) : (
-                <div className="flex items-center gap-3 sm:gap-4">
-                  <Link href="/login" className="navbar-option text-white hover:text-white/80">
-                    Sign in
+                <div className="flex items-center gap-2.5 normal-case tracking-normal">
+                  <Link
+                    href="/login"
+                    className="rounded-lg bg-[#7c3aed] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#6d28d9] transition"
+                  >
+                    Login
                   </Link>
                   <Link
                     href="/signup"
-                    className="hidden sm:inline navbar-option text-white hover:text-white/80"
+                    className="hidden sm:inline-flex rounded-lg border border-white/20 bg-[#14171d] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 hover:border-white/40 hover:text-white transition"
                   >
-                    Create account
+                    Sign Up
                   </Link>
                 </div>
               )}

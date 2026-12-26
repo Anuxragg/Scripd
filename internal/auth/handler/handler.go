@@ -29,6 +29,7 @@ const (
 
 type authService interface {
 	CheckUsernameAvailability(context.Context, string) (bool, error)
+	CheckEmailAvailability(context.Context, string) (bool, error)
 	Register(context.Context, string, string, string, string) (service.SessionResult, error)
 	Login(context.Context, string, string) (service.SessionResult, error)
 	LoginWithGoogle(context.Context, string) (service.SessionResult, error)
@@ -123,6 +124,7 @@ func (h *Handler) RegisterRoutes(router chi.Router) {
 	router.Route("/auth", func(authRouter chi.Router) {
 		authRouter.Use(noStore)
 		authRouter.With(platformmiddleware.RateLimit(60, 15*time.Minute)).Get("/username-availability", h.CheckUsernameAvailability)
+		authRouter.With(platformmiddleware.RateLimit(60, 15*time.Minute)).Get("/email-availability", h.CheckEmailAvailability)
 		authRouter.With(platformmiddleware.RateLimit(5, time.Hour)).Post("/register", h.Register)
 		authRouter.With(platformmiddleware.RateLimit(10, 15*time.Minute)).Post("/login", h.Login)
 		authRouter.With(platformmiddleware.RateLimit(15, 15*time.Minute)).Post("/google", h.GoogleLogin)
@@ -141,6 +143,16 @@ func (h *Handler) RegisterRoutes(router chi.Router) {
 func (h *Handler) CheckUsernameAvailability(w http.ResponseWriter, r *http.Request) {
 	username := r.URL.Query().Get("username")
 	available, err := h.service.CheckUsernameAvailability(r.Context(), username)
+	if err != nil {
+		h.writeFailure(w, r, err)
+		return
+	}
+	response.WriteJSON(w, http.StatusOK, map[string]bool{"available": available})
+}
+
+func (h *Handler) CheckEmailAvailability(w http.ResponseWriter, r *http.Request) {
+	email := r.URL.Query().Get("email")
+	available, err := h.service.CheckEmailAvailability(r.Context(), email)
 	if err != nil {
 		h.writeFailure(w, r, err)
 		return

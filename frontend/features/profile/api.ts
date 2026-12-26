@@ -45,7 +45,28 @@ const followStatusResponseSchema = z.object({
   data: followStatusSchema,
 });
 
+export const followUserSchema = z.object({
+  id: z.string(),
+  username: z.string(),
+  display_name: z.string(),
+  avatar_url: z.string(),
+  followed_at: z.string(),
+});
+
+const followUserListResponseSchema = z.object({
+  data: z
+    .array(followUserSchema)
+    .nullish()
+    .transform((val) => val ?? []),
+});
+
 const followMutationResponseSchema = z.object({
+  data: z
+    .object({
+      following: z.boolean().optional(),
+      unfollowed: z.boolean().optional(),
+    })
+    .optional(),
   following: z.boolean().optional(),
   unfollowed: z.boolean().optional(),
 });
@@ -54,6 +75,7 @@ export type PublicProfile = z.infer<typeof publicProfileSchema>;
 export type FavoriteBook = z.infer<typeof favoriteBookSchema>;
 export type ProfileStats = z.infer<typeof profileStatsSchema>;
 export type FollowStatus = z.infer<typeof followStatusSchema>;
+export type FollowUser = z.infer<typeof followUserSchema>;
 
 export type UpdateProfileInput = {
   username?: string;
@@ -113,20 +135,37 @@ export async function removeFavoriteBook(openLibraryKey: string): Promise<void> 
 
 export async function getFollowStatus(username: string): Promise<FollowStatus> {
   const response = await apiRequest(
-    `/api/v1/users/${username}/follow-status`,
+    `/api/v1/users/${encodeURIComponent(username)}/follow-status`,
     followStatusResponseSchema,
   );
   return response.data;
 }
 
+export async function getFollowers(username: string, limit = 20): Promise<FollowUser[]> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  const response = await apiRequest(
+    `/api/v1/users/${encodeURIComponent(username)}/followers?${query.toString()}`,
+    followUserListResponseSchema,
+  );
+  return response.data;
+}
+
 export async function followUser(username: string): Promise<void> {
-  await apiRequest(`/api/v1/users/${username}/follow`, followMutationResponseSchema, {
-    method: "POST",
-  });
+  await apiRequest(
+    `/api/v1/users/${encodeURIComponent(username)}/follow`,
+    followMutationResponseSchema,
+    {
+      method: "POST",
+    },
+  );
 }
 
 export async function unfollowUser(username: string): Promise<void> {
-  await apiRequest(`/api/v1/users/${username}/follow`, followMutationResponseSchema, {
-    method: "DELETE",
-  });
+  await apiRequest(
+    `/api/v1/users/${encodeURIComponent(username)}/follow`,
+    followMutationResponseSchema,
+    {
+      method: "DELETE",
+    },
+  );
 }

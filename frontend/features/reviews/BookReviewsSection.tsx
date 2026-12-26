@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowDownUp,
@@ -14,6 +15,7 @@ import {
   ThumbsUp,
 } from "lucide-react";
 import { Reactions, type Reaction, type ReactionOption } from "@/components/ui/reactions";
+import { ApiError } from "@/lib/api/client";
 import { useCurrentUser } from "@/features/auth/hooks";
 import {
   useFollowStatus,
@@ -127,15 +129,18 @@ function ratingToCategory(rating?: number | null): ReviewRatingCategory {
 }
 
 function ReviewFollowButton({ username }: { username: string }) {
+  const router = useRouter();
   const userQuery = useCurrentUser();
   const currentUser = userQuery.data;
   const viewer = currentUser?.username?.toLowerCase() ?? "guest";
-  const targetUsername = username.toLowerCase();
+  const targetUsername = username.trim().toLowerCase();
+  const isPlaceholderAuthor =
+    !targetUsername || targetUsername === "guest" || targetUsername === "you";
   const isSelf = Boolean(
     currentUser?.username && currentUser.username.toLowerCase() === targetUsername,
   );
 
-  const followStatusQuery = useFollowStatus(username);
+  const followStatusQuery = useFollowStatus(isPlaceholderAuthor ? "" : username);
   const followMutation = useFollowUser(username);
   const unfollowMutation = useUnfollowUser(username);
 
@@ -147,11 +152,18 @@ function ReviewFollowButton({ username }: { username: string }) {
 
   const isPending = followMutation.isPending || unfollowMutation.isPending;
 
-  if (isSelf) return null;
+  if (isSelf || isPlaceholderAuthor) return null;
 
   async function handleToggleFollow(e: React.MouseEvent) {
     e.stopPropagation();
-    const nextState = !isFollowing;
+
+    if (!currentUser) {
+      router.push("/login");
+      return;
+    }
+
+    const wasFollowing = isFollowing;
+    const nextState = !wasFollowing;
 
     setFollowingList((prev) =>
       nextState
@@ -162,13 +174,27 @@ function ReviewFollowButton({ username }: { username: string }) {
     );
 
     try {
-      if (isFollowing) {
+      if (wasFollowing) {
         await unfollowMutation.mutateAsync();
       } else {
         await followMutation.mutateAsync();
       }
-    } catch {
-      // Local optimistic state kept
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.push("/login");
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        return;
+      }
+      // Revert optimistic local state if the backend request failed
+      setFollowingList((prev) =>
+        wasFollowing
+          ? prev.includes(targetUsername)
+            ? prev
+            : [...prev, targetUsername]
+          : prev.filter((u) => u !== targetUsername),
+      );
     }
   }
 

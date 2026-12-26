@@ -123,6 +123,10 @@ func (s *memoryStore) UsernameAvailable(_ context.Context, username string) (boo
 	return s.user.ID == "" || !strings.EqualFold(s.user.Username, username), nil
 }
 
+func (s *memoryStore) EmailAvailable(_ context.Context, email string) (bool, error) {
+	return s.user.ID == "" || !strings.EqualFold(s.user.Email, email), nil
+}
+
 func (s *memoryStore) CreateUserWithSession(_ context.Context, user authdomain.User, tokenHash []byte, expiresAt time.Time, verificationHash []byte, _ time.Time) (authdomain.User, string, error) {
 	if s.user.ID != "" {
 		if s.user.Username == user.Username {
@@ -441,5 +445,34 @@ func TestPasswordResetFlow(t *testing.T) {
 	}
 	if loginResult.User.Email != "reader@example.com" {
 		t.Fatalf("Login() email = %s, want reader@example.com", loginResult.User.Email)
+	}
+}
+
+func TestCheckEmailAvailability(t *testing.T) {
+	store := newMemoryStore()
+	svc := New(store, "test-access-secret-with-at-least-32-bytes")
+
+	if _, err := svc.CheckEmailAvailability(t.Context(), "not-an-email"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CheckEmailAvailability() invalid error = %v, want ErrInvalidInput", err)
+	}
+
+	available, err := svc.CheckEmailAvailability(t.Context(), "Reader@Example.com")
+	if err != nil {
+		t.Fatalf("CheckEmailAvailability() error = %v", err)
+	}
+	if !available {
+		t.Fatal("CheckEmailAvailability() = false before registration, want true")
+	}
+
+	if _, err := svc.Register(t.Context(), "reader_one", "reader@example.com", "", "correct horse battery"); err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+
+	available, err = svc.CheckEmailAvailability(t.Context(), "  READER@example.com ")
+	if err != nil {
+		t.Fatalf("CheckEmailAvailability() registered error = %v", err)
+	}
+	if available {
+		t.Fatal("CheckEmailAvailability() = true for existing email, want false")
 	}
 }

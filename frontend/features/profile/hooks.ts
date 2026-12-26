@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "@/lib/api/client";
 import { useCurrentUser } from "@/features/auth/hooks";
 import {
   getProfile,
@@ -9,8 +10,10 @@ import {
   addFavoriteBook,
   removeFavoriteBook,
   getFollowStatus,
+  getFollowers,
   followUser,
   unfollowUser,
+  type FollowStatus,
   type PublicProfile,
   type UpdateProfileInput,
   type AddFavoriteBookInput,
@@ -45,16 +48,54 @@ export function useFollowStatus(username: string) {
   });
 }
 
+export function useFollowers(username: string, enabled = true) {
+  return useQuery({
+    queryKey: ["users", "followers", username.toLowerCase()],
+    queryFn: () => getFollowers(username),
+    enabled: enabled && Boolean(username.trim()),
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useFollowUser(username: string) {
   const queryClient = useQueryClient();
+  const userQuery = useCurrentUser();
+  const viewer = userQuery.data?.username?.toLowerCase() ?? "anonymous";
+  const statusKey = ["users", "follow-status", viewer, username.toLowerCase()] as const;
+
   return useMutation({
     mutationFn: () => followUser(username),
-    onSuccess: () => {
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: statusKey });
+      const previous = queryClient.getQueryData<FollowStatus>(statusKey);
+      queryClient.setQueryData<FollowStatus>(statusKey, (current) => ({
+        is_following: true,
+        followers_count: current ? current.followers_count + 1 : 1,
+        following_count: current?.following_count ?? 0,
+      }));
+      return { previous };
+    },
+    onError: (err, _vars, context) => {
+      if (err instanceof ApiError && err.status === 409) {
+        return;
+      }
+      if (context?.previous !== undefined) {
+        queryClient.setQueryData(statusKey, context.previous);
+      }
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({
         queryKey: ["users", "follow-status"],
       });
       queryClient.invalidateQueries({
         queryKey: ["users", "stats", username.toLowerCase()],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["users", "followers", username.toLowerCase()],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["feed"],
       });
     },
   });
@@ -62,14 +103,42 @@ export function useFollowUser(username: string) {
 
 export function useUnfollowUser(username: string) {
   const queryClient = useQueryClient();
+  const userQuery = useCurrentUser();
+  const viewer = userQuery.data?.username?.toLowerCase() ?? "anonymous";
+  const statusKey = ["users", "follow-status", viewer, username.toLowerCase()] as const;
+
   return useMutation({
     mutationFn: () => unfollowUser(username),
-    onSuccess: () => {
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: statusKey });
+      const previous = queryClient.getQueryData<FollowStatus>(statusKey);
+      queryClient.setQueryData<FollowStatus>(statusKey, (current) => ({
+        is_following: false,
+        followers_count: current ? Math.max(0, current.followers_count - 1) : 0,
+        following_count: current?.following_count ?? 0,
+      }));
+      return { previous };
+    },
+    onError: (err, _vars, context) => {
+      if (err instanceof ApiError && err.status === 409) {
+        return;
+      }
+      if (context?.previous !== undefined) {
+        queryClient.setQueryData(statusKey, context.previous);
+      }
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({
         queryKey: ["users", "follow-status"],
       });
       queryClient.invalidateQueries({
         queryKey: ["users", "stats", username.toLowerCase()],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["users", "followers", username.toLowerCase()],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["feed"],
       });
     },
   });

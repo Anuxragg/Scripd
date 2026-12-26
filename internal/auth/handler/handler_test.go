@@ -79,8 +79,9 @@ func TestLoginRejectsUnapprovedOriginBeforeCallingService(t *testing.T) {
 }
 
 type stubAuthService struct {
-	result     service.SessionResult
-	loginCalls int
+	result         service.SessionResult
+	loginCalls     int
+	emailAvailable bool
 }
 
 func (s *stubAuthService) Register(context.Context, string, string, string, string) (service.SessionResult, error) {
@@ -89,6 +90,10 @@ func (s *stubAuthService) Register(context.Context, string, string, string, stri
 
 func (s *stubAuthService) CheckUsernameAvailability(context.Context, string) (bool, error) {
 	return true, nil
+}
+
+func (s *stubAuthService) CheckEmailAvailability(context.Context, string) (bool, error) {
+	return s.emailAvailable, nil
 }
 
 func (s *stubAuthService) Login(context.Context, string, string) (service.SessionResult, error) {
@@ -235,6 +240,29 @@ func TestLoginSupportsSameSiteNoneOption(t *testing.T) {
 	for _, cookie := range response.Result().Cookies() {
 		if !cookie.Secure || cookie.SameSite != http.SameSiteNoneMode {
 			t.Errorf("cookie %q expected secure with SameSite=None: %#v", cookie.Name, cookie)
+		}
+	}
+}
+
+func TestCheckEmailAvailabilityEndpoint(t *testing.T) {
+	for _, wantAvailable := range []bool{true, false} {
+		stub := &stubAuthService{emailAvailable: wantAvailable}
+		router := chi.NewRouter()
+		New(stub, false, []string{"https://app.example"}, zerolog.Nop()).RegisterRoutes(router)
+
+		request := httptest.NewRequest(http.MethodGet, "/auth/email-availability?email=reader@example.com", nil)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
+		}
+		want := `"available":true`
+		if !wantAvailable {
+			want = `"available":false`
+		}
+		if !strings.Contains(response.Body.String(), want) {
+			t.Fatalf("response body = %s, want %s", response.Body.String(), want)
 		}
 	}
 }

@@ -32,6 +32,10 @@ type coverService interface {
 	GetCover(context.Context, book.DescriptionLookup) (string, error)
 }
 
+type discoverService interface {
+	Discover(context.Context) (book.DiscoverSections, error)
+}
+
 type Handler struct {
 	service bookService
 	log     zerolog.Logger
@@ -44,6 +48,7 @@ func New(service bookService, log zerolog.Logger) *Handler {
 func (h *Handler) RegisterRoutes(router chi.Router) {
 	router.Route("/books", func(books chi.Router) {
 		books.With(platformmiddleware.RateLimit(30, time.Minute)).Get("/search", h.Search)
+		books.With(platformmiddleware.RateLimit(60, time.Minute)).Get("/discover", h.Discover)
 		books.With(platformmiddleware.RateLimit(30, time.Minute)).Get("/description", h.Description)
 		books.With(platformmiddleware.RateLimit(30, time.Minute)).Get("/cover", h.Cover)
 		books.Get("/{bookID}", h.Get)
@@ -165,6 +170,23 @@ func (h *Handler) Cover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.WriteJSON(w, http.StatusOK, map[string]string{"cover_url": coverURL})
+}
+
+func (h *Handler) Discover(w http.ResponseWriter, r *http.Request) {
+	discover, ok := h.service.(discoverService)
+	if !ok {
+		h.writeFailure(w, r, service.ErrCatalogUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), bookRequestTimeout)
+	defer cancel()
+	sections, err := discover.Discover(ctx)
+	if err != nil {
+		h.writeFailure(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	response.WriteJSON(w, http.StatusOK, sections)
 }
 
 func (h *Handler) writeFailure(w http.ResponseWriter, r *http.Request, err error) {

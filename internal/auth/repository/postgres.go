@@ -33,6 +33,18 @@ func (r *Postgres) UsernameAvailable(ctx context.Context, username string) (bool
 	return available, nil
 }
 
+func (r *Postgres) EmailAvailable(ctx context.Context, email string) (bool, error) {
+	var available bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT NOT EXISTS (
+			SELECT 1 FROM users WHERE lower(email) = lower($1)
+		)`, email).Scan(&available)
+	if err != nil {
+		return false, fmt.Errorf("check email availability: %w", err)
+	}
+	return available, nil
+}
+
 type queryRower interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }

@@ -38,7 +38,19 @@ type ImportedBook struct {
 	Authors        []string
 	CoverURL       *string
 	PublishedYear  *int
+	Description    *string
+	Genres         []string
 	RawMetadata    json.RawMessage
+}
+
+// DiscoverSections contains curated and up-to-date book shelves for the home page.
+type DiscoverSections struct {
+	TalkOfTheTown   []Book `json:"talk_of_the_town"`
+	EditorsPick     []Book `json:"editors_pick"`
+	SciFiFantasy    []Book `json:"sci_fi_fantasy"`
+	MysteryThriller []Book `json:"mystery_thriller"`
+	LiteraryFiction []Book `json:"literary_fiction"`
+	RomanceClassics []Book `json:"romance_classics"`
 }
 
 type ProviderSearch struct {

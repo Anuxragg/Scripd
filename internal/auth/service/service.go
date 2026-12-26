@@ -53,6 +53,7 @@ const (
 
 type Store interface {
 	UsernameAvailable(context.Context, string) (bool, error)
+	EmailAvailable(context.Context, string) (bool, error)
 	CreateUserWithSession(context.Context, authdomain.User, []byte, time.Time, []byte, time.Time) (authdomain.User, string, error)
 	GetUserByIdentifier(context.Context, string) (authdomain.User, error)
 	GetUserForSession(context.Context, string, string) (authdomain.User, error)
@@ -197,6 +198,18 @@ func (s *Service) CheckUsernameAvailability(ctx context.Context, username string
 		return false, ErrInvalidInput
 	}
 	return s.store.UsernameAvailable(ctx, username)
+}
+
+func (s *Service) CheckEmailAvailability(ctx context.Context, email string) (bool, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if len(email) > 254 {
+		return false, ErrInvalidInput
+	}
+	parsedEmail, err := mail.ParseAddress(email)
+	if err != nil || parsedEmail.Address != email {
+		return false, ErrInvalidInput
+	}
+	return s.store.EmailAvailable(ctx, email)
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, token string) error {

@@ -119,3 +119,21 @@ func (s *stubBookService) Search(ctx context.Context, query string, _, _ int) (s
 func (s *stubBookService) GetByID(context.Context, string) (book.Book, error) {
 	return s.getResult, s.getErr
 }
+
+func (s *stubBookService) Discover(context.Context) (book.DiscoverSections, error) {
+	return book.DiscoverSections{
+		TalkOfTheTown: []book.Book{{ID: "0c8c2ac1-e60f-4c79-a9c2-5c23a4407d3d", Title: "Chart Book", Authors: []string{"Author A"}}},
+	}, nil
+}
+
+func TestDiscoverEndpointReturnsSections(t *testing.T) {
+	stub := &stubBookService{}
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/books/discover", nil)
+	newTestRouter(stub).ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Contains(t, response.Header().Get("Cache-Control"), "max-age=300")
+	require.Contains(t, response.Body.String(), `"talk_of_the_town"`)
+	require.Contains(t, response.Body.String(), `"Chart Book"`)
+}

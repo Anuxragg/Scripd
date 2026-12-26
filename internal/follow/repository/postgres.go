@@ -129,7 +129,7 @@ func (p *Postgres) ListFollowing(ctx context.Context, userID string, limit int) 
 }
 
 func scanFollowUsers(rows pgx.Rows) ([]follow.FollowUser, error) {
-	var users []follow.FollowUser
+	users := make([]follow.FollowUser, 0)
 	for rows.Next() {
 		var u follow.FollowUser
 		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.FollowedAt); err != nil {

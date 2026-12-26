@@ -28,26 +28,30 @@ type followService interface {
 }
 
 type Handler struct {
-	service         followService
-	requireUser     func(http.Handler) http.Handler
-	requireVerified func(http.Handler) http.Handler
-	log             zerolog.Logger
+	service      followService
+	requireUser  func(http.Handler) http.Handler
+	optionalUser func(http.Handler) http.Handler
+	log          zerolog.Logger
 }
 
-func New(svc followService, requireUser, requireVerified func(http.Handler) http.Handler, log zerolog.Logger) *Handler {
+func New(svc followService, requireUser, optionalUser func(http.Handler) http.Handler, log zerolog.Logger) *Handler {
 	return &Handler{
-		service:         svc,
-		requireUser:     requireUser,
-		requireVerified: requireVerified,
-		log:             log,
+		service:      svc,
+		requireUser:  requireUser,
+		optionalUser: optionalUser,
+		log:          log,
 	}
 }
 
 func (h *Handler) RegisterRoutes(router chi.Router) {
 	mutationLimit := middleware.RateLimit(60, time.Minute)
 
-	// Public routes
-	router.Get("/users/{username}/follow-status", h.GetStatus)
+	// Public routes (follow-status attaches viewer ID when authenticated)
+	if h.optionalUser != nil {
+		router.With(h.optionalUser).Get("/users/{username}/follow-status", h.GetStatus)
+	} else {
+		router.Get("/users/{username}/follow-status", h.GetStatus)
+	}
 	router.Get("/users/{username}/followers", h.ListFollowers)
 	router.Get("/users/{username}/following", h.ListFollowing)
 

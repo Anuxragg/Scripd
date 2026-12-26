@@ -56,17 +56,39 @@ type descriptionCacheRepository interface {
 	UpsertDescriptionCache(context.Context, book.DescriptionCacheEntry) error
 }
 
+type appleChartProvider interface {
+	FetchChart(context.Context, string, int) ([]book.ImportedBook, error)
+}
+
+type googleCatalogProvider interface {
+	SearchCatalog(context.Context, string, string, int) ([]book.ImportedBook, error)
+}
+
+type sortedProvider interface {
+	SearchWithSort(context.Context, string, string, int, int) (book.ProviderSearch, error)
+}
+
 type Service struct {
 	provider            provider
 	repository          repository
 	descriptionProvider descriptionProvider
 	coverProvider       coverProvider
+	appleProvider       appleChartProvider
+	googleCatalog       googleCatalogProvider
 	coverCacheMu        sync.Mutex
 	coverCache          map[string]coverCacheEntry
+	discoverCacheMu     sync.Mutex
+	discoverFetchMu     sync.Mutex
+	discoverCache       *discoverCacheEntry
 }
 
 type coverCacheEntry struct {
 	url       string
+	expiresAt time.Time
+}
+
+type discoverCacheEntry struct {
+	sections  book.DiscoverSections
 	expiresAt time.Time
 }
 
@@ -84,8 +106,14 @@ func New(provider provider, repository repository, descriptionProviders ...descr
 	if len(descriptionProviders) > 0 {
 		service.descriptionProvider = descriptionProviders[0]
 		service.coverProvider, _ = descriptionProviders[0].(coverProvider)
+		service.googleCatalog, _ = descriptionProviders[0].(googleCatalogProvider)
 	}
 	return service
+}
+
+// SetAppleBooks attaches the Apple Books RSS chart provider for home discovery feeds.
+func (s *Service) SetAppleBooks(apple appleChartProvider) {
+	s.appleProvider = apple
 }
 
 func (s *Service) Search(ctx context.Context, query string, page, limit int) (SearchPage, error) {

@@ -7,7 +7,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { ApiError } from "@/lib/api/client";
-import { checkUsernameAvailability } from "@/features/auth/api";
+import { checkEmailAvailability, checkUsernameAvailability } from "@/features/auth/api";
 import { useLogin, useRegister } from "@/features/auth/hooks";
 import { sendSupabaseOtp, verifySupabaseOtp } from "@/lib/auth/supabaseAuth";
 import { GoogleLoginButton } from "@/features/auth/GoogleLoginButton";
@@ -286,6 +286,9 @@ export function RegisterForm() {
     "idle" | "checking" | "available" | "taken" | "error"
   >("idle");
   const [email, setEmail] = useState("");
+  const [emailAvailability, setEmailAvailability] = useState<
+    "idle" | "checking" | "available" | "taken" | "error"
+  >("idle");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [password, setPassword] = useState("");
@@ -332,6 +335,36 @@ export function RegisterForm() {
       controller.abort();
     };
   }, [username, step]);
+
+  useEffect(() => {
+    if (step !== 2) return;
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setEmailAvailability("checking");
+      checkEmailAvailability(cleanEmail, controller.signal)
+        .then(({ available }) => {
+          if (!controller.signal.aborted) {
+            setEmailAvailability(available ? "available" : "taken");
+          }
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted) {
+            setEmailAvailability(err instanceof ApiError && err.status === 400 ? "idle" : "error");
+          }
+        });
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [email, step]);
 
   async function handleCheckUsername(e: React.FormEvent) {
     e.preventDefault();
@@ -382,6 +415,28 @@ export function RegisterForm() {
 
     isVerifyingRef.current = false;
     setIsLoading(true);
+    setEmailAvailability("checking");
+    try {
+      const { available } = await checkEmailAvailability(cleanEmail.toLowerCase());
+      if (!available) {
+        setEmailAvailability("taken");
+        setSubmitError("An account with this email already exists. Please sign in instead.");
+        setIsLoading(false);
+        return;
+      }
+      setEmailAvailability("available");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 400) {
+        setEmailAvailability("idle");
+        setSubmitError("Please enter a valid email address.");
+      } else {
+        setEmailAvailability("error");
+        setSubmitError("Couldn't check email availability. Please try again.");
+      }
+      setIsLoading(false);
+      return;
+    }
+
     try {
       await sendSupabaseOtp(cleanEmail);
       setIsLoading(false);
@@ -425,7 +480,9 @@ export function RegisterForm() {
         setIsLoading(false);
         const msg =
           backendErr instanceof ApiError
-            ? backendErr.message
+            ? backendErr.code === "registration_unavailable"
+              ? "An account with this email or username already exists. Please sign in instead."
+              : backendErr.message
             : backendErr instanceof Error
               ? backendErr.message
               : "Failed to create account in database.";
@@ -545,12 +602,37 @@ export function RegisterForm() {
             <input
               type="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                setEmailAvailability("idle");
+                setSubmitError("");
+              }}
               placeholder="name@example.com"
               className="w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 outline-none transition focus:border-purple-600 focus:ring-2 focus:ring-purple-600/15"
               autoComplete="email"
               required
             />
+            {emailAvailability !== "idle" && (
+              <p
+                className={`mt-1 text-[11px] ${
+                  emailAvailability === "available"
+                    ? "text-emerald-600"
+                    : emailAvailability === "taken" || emailAvailability === "error"
+                      ? "text-red-600"
+                      : "text-gray-400"
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                {emailAvailability === "checking"
+                  ? "Checking email…"
+                  : emailAvailability === "available"
+                    ? "Email is available."
+                    : emailAvailability === "taken"
+                      ? "An account with this email already exists."
+                      : "Couldn't check email availability. You can try again."}
+              </p>
+            )}
           </div>
 
           {/* First Name & Last Name (2 Columns) */}
@@ -659,10 +741,12 @@ export function RegisterForm() {
 
           <button
             type="submit"
-            disabled={isLoading}
+            disabled={
+              isLoading || emailAvailability === "checking" || emailAvailability === "taken"
+            }
             className="mt-3 w-full rounded-xl bg-[#8b5cf6] hover:bg-[#7c3aed] py-3 text-[16px] font-medium leading-[24px] text-white font-['Inter',sans-serif] shadow-md shadow-purple-500/20 transition cursor-pointer disabled:opacity-60"
           >
-            {isLoading ? "Sending code…" : "Get OTP"}
+            {isLoading || emailAvailability === "checking" ? "Checking…" : "Get OTP"}
           </button>
 
           <div className="pt-1 text-center">

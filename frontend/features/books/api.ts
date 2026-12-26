@@ -58,6 +58,39 @@ const bookCoverResponseSchema = z.object({
   data: z.object({ cover_url: z.url() }),
 });
 
+const discoverSectionsSchema = z.object({
+  talk_of_the_town: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  editors_pick: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  sci_fi_fantasy: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  mystery_thriller: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  literary_fiction: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  romance_classics: z
+    .array(bookSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+});
+
+const discoverResponseSchema = z.object({
+  data: discoverSectionsSchema,
+});
+
+export type DiscoverSections = z.infer<typeof discoverSectionsSchema>;
+
 export interface BookDescriptionLookup {
   title: string;
   authors: string[];
@@ -94,6 +127,11 @@ export async function getBookCoverByISBN(lookup: BookDescriptionLookup): Promise
     bookCoverResponseSchema,
   );
   return response.data.cover_url;
+}
+
+export async function discoverBooks(): Promise<DiscoverSections> {
+  const response = await apiRequest("/api/v1/books/discover", discoverResponseSchema);
+  return response.data;
 }
 
 export const FAMOUS_BOOKS_CATALOG: Book[] = [

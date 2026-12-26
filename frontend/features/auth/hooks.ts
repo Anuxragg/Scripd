@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   currentUser,
@@ -69,11 +70,14 @@ export function useRegister() {
 
 export function useLogout() {
   const queryClient = useQueryClient();
+  const router = useRouter();
   return useMutation({
     mutationFn: logout,
     onSuccess: () => {
       queryClient.clear();
       queryClient.setQueryData(currentUserKey, null);
+      router.replace("/login");
+      router.refresh();
     },
   });
 }

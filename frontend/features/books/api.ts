@@ -101,32 +101,357 @@ export type Book = z.infer<typeof bookSchema>;
 export type BookSearchResult = z.infer<typeof searchResponseSchema>;
 
 export async function getBookDescription(lookup: BookDescriptionLookup): Promise<string> {
-  const params = new URLSearchParams({ title: lookup.title });
+  const title = lookup.title.trim();
+  if (!title) return "";
+
+  const params = new URLSearchParams({ title });
   for (const author of lookup.authors.slice(0, 5)) {
-    params.append("author", author);
+    if (author.trim()) params.append("author", author.trim());
   }
-  if (lookup.isbn13) {
-    params.set("isbn13", lookup.isbn13);
+  if (lookup.isbn13?.trim()) {
+    params.set("isbn13", lookup.isbn13.trim());
   }
-  const response = await apiRequest(
-    `/api/v1/books/description?${params.toString()}`,
-    bookDescriptionResponseSchema,
-  );
-  return response.data.description;
+
+  try {
+    const response = await apiRequest(
+      `/api/v1/books/description?${params.toString()}`,
+      bookDescriptionResponseSchema,
+    );
+    const backendDesc = cleanSummaryText(response.data.description);
+    if (isUsefulSummaryText(backendDesc)) {
+      return backendDesc;
+    }
+  } catch {
+    // Backend unavailable or timed out; fall through to public catalog fallbacks
+  }
+
+  const olResult = await lookupOpenLibrarySummary(lookup);
+  if (olResult.description) {
+    return olResult.description;
+  }
+
+  const wikiDesc = await lookupWikipediaBookSummary(lookup);
+  if (wikiDesc) {
+    return wikiDesc;
+  }
+
+  return olResult.firstSentence ?? "";
+}
+
+async function fetchJsonSafe(url: string, timeoutMs = 4500): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+function cleanSummaryText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|\/)[^)]+\)/g, "$1")
+    .replace(/^\s*\[[^\]]+\]:\s*https?:\/\/\S+.*$/gm, " ")
+    .replace(/\(\[source\]\[1\]\)/g, "")
+    .replace(/[*_]{2}/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^["']|["']$/g, "")
+    .trim();
+}
+
+function extractOpenLibraryTextField(raw: unknown): string {
+  if (typeof raw === "string") return cleanSummaryText(raw);
+  if (raw && typeof raw === "object") {
+    const val = (raw as { value?: unknown }).value;
+    if (typeof val === "string") return cleanSummaryText(val);
+  }
+  return "";
+}
+
+function isUsefulSummaryText(value: string): boolean {
+  if (value.length < 20) return false;
+  const lower = value.toLowerCase();
+  const placeholders = [
+    "no description available",
+    "description unavailable",
+    "summary unavailable",
+    "overview unavailable",
+  ];
+  return !(value.length < 80 && placeholders.some((phrase) => lower.includes(phrase)));
+}
+
+function stripSubtitleFromTitle(title: string): string {
+  const cut = title.split(/[:–—]/)[0]?.trim() || title.trim();
+  const noParens = cut.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  return noParens || cut;
+}
+
+function normalizeMatchTokens(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function bookCandidateMatches(
+  lookup: BookDescriptionLookup,
+  candidateTitle: unknown,
+  candidateAuthors: unknown,
+): boolean {
+  if (typeof candidateTitle !== "string") return false;
+  const wanted = normalizeMatchTokens(lookup.title);
+  const wantedBase = normalizeMatchTokens(stripSubtitleFromTitle(lookup.title));
+  const got = normalizeMatchTokens(candidateTitle);
+  const gotBase = normalizeMatchTokens(stripSubtitleFromTitle(candidateTitle));
+  if (!got) return false;
+  const titleMatches =
+    wanted === got ||
+    (wantedBase.length > 0 && gotBase.length > 0 && wantedBase === gotBase) ||
+    (wantedBase.length > 0 && got.startsWith(wantedBase + " "));
+  if (!titleMatches) return false;
+
+  const authors = Array.isArray(candidateAuthors)
+    ? candidateAuthors.filter((a): a is string => typeof a === "string")
+    : [];
+  if (lookup.authors.length === 0) return true;
+  return lookup.authors.some((wantedAuthor) => {
+    const wNorm = normalizeMatchTokens(wantedAuthor);
+    const wTokens = wNorm.split(" ").filter((t) => t.length >= 3);
+    const wLast = wTokens[wTokens.length - 1];
+    return authors.some((gotAuthor) => {
+      const gNorm = normalizeMatchTokens(gotAuthor);
+      if (!wNorm || !gNorm) return false;
+      if (wNorm === gNorm || gNorm.includes(wNorm) || wNorm.includes(gNorm)) return true;
+      const gTokens = gNorm.split(" ").filter((t) => t.length >= 3);
+      return Boolean(wLast && gTokens[gTokens.length - 1] === wLast);
+    });
+  });
+}
+
+async function lookupOpenLibrarySummary(
+  lookup: BookDescriptionLookup,
+): Promise<{ description?: string; firstSentence?: string }> {
+  const isbn = lookup.isbn13?.replace(/[^0-9]/g, "") ?? "";
+  if (isbn.length === 13) {
+    const editionData = (await fetchJsonSafe(
+      `https://openlibrary.org/isbn/${encodeURIComponent(isbn)}.json`,
+    )) as { description?: unknown; works?: Array<{ key?: unknown }> } | null;
+    if (editionData) {
+      const edDesc = extractOpenLibraryTextField(editionData.description);
+      if (isUsefulSummaryText(edDesc)) {
+        return { description: edDesc };
+      }
+      const workKey = editionData.works?.find((w) => typeof w?.key === "string")?.key;
+      if (typeof workKey === "string") {
+        const workData = (await fetchJsonSafe(`https://openlibrary.org${workKey}.json`)) as {
+          description?: unknown;
+          first_sentence?: unknown;
+        } | null;
+        if (workData) {
+          const workDesc = extractOpenLibraryTextField(workData.description);
+          if (isUsefulSummaryText(workDesc)) return { description: workDesc };
+          const workFs = extractOpenLibraryTextField(workData.first_sentence);
+          if (isUsefulSummaryText(workFs)) return { firstSentence: workFs };
+        }
+      }
+    }
+  }
+
+  const baseTitle = stripSubtitleFromTitle(lookup.title);
+  if (!baseTitle) return {};
+  const searchParams = new URLSearchParams({
+    title: baseTitle,
+    limit: "5",
+    fields: "key,title,author_name,first_sentence",
+  });
+  if (lookup.authors[0]?.trim()) {
+    searchParams.set("author", lookup.authors[0].trim());
+  }
+  const searchData = (await fetchJsonSafe(
+    `https://openlibrary.org/search.json?${searchParams.toString()}`,
+  )) as {
+    docs?: Array<{
+      key?: unknown;
+      title?: unknown;
+      author_name?: unknown;
+      first_sentence?: unknown;
+    }>;
+  } | null;
+
+  const docs = Array.isArray(searchData?.docs) ? searchData.docs : [];
+  let firstSentenceFallback: string | undefined;
+
+  for (const doc of docs) {
+    if (!bookCandidateMatches(lookup, doc.title, doc.author_name)) continue;
+    if (typeof doc.key === "string" && /^\/works\/OL\d+W$/i.test(doc.key)) {
+      const workData = (await fetchJsonSafe(`https://openlibrary.org${doc.key}.json`)) as {
+        description?: unknown;
+        first_sentence?: unknown;
+      } | null;
+      if (workData) {
+        const workDesc = extractOpenLibraryTextField(workData.description);
+        if (isUsefulSummaryText(workDesc)) return { description: workDesc };
+        const workFs = extractOpenLibraryTextField(workData.first_sentence);
+        if (!firstSentenceFallback && isUsefulSummaryText(workFs)) {
+          firstSentenceFallback = workFs;
+        }
+      }
+    }
+    if (!firstSentenceFallback && Array.isArray(doc.first_sentence)) {
+      const fs = cleanSummaryText(doc.first_sentence[0]);
+      if (isUsefulSummaryText(fs)) firstSentenceFallback = fs;
+    }
+  }
+
+  return { firstSentence: firstSentenceFallback };
+}
+
+async function lookupWikipediaBookSummary(lookup: BookDescriptionLookup): Promise<string> {
+  const baseTitle = stripSubtitleFromTitle(lookup.title);
+  if (!baseTitle) return "";
+  const queryText = `"${baseTitle}" ${lookup.authors[0]?.trim() ?? ""} book`.trim();
+  const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(queryText)}&srlimit=4&format=json&origin=*`;
+  const searchData = (await fetchJsonSafe(searchUrl)) as {
+    query?: { search?: Array<{ title?: unknown }> };
+  } | null;
+  const hits = Array.isArray(searchData?.query?.search) ? searchData.query.search : [];
+
+  const wantedBase = normalizeMatchTokens(baseTitle);
+  for (const hit of hits) {
+    if (typeof hit.title !== "string") continue;
+    const hitNorm = normalizeMatchTokens(stripSubtitleFromTitle(hit.title));
+    if (!hitNorm || (hitNorm !== wantedBase && !hitNorm.startsWith(wantedBase + " "))) {
+      continue;
+    }
+    const slug = encodeURIComponent(hit.title.trim().replace(/\s+/g, "_"));
+    const summaryData = (await fetchJsonSafe(
+      `https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`,
+    )) as { type?: unknown; description?: unknown; extract?: unknown } | null;
+    if (!summaryData || (summaryData.type && summaryData.type !== "standard")) continue;
+
+    const extract = cleanSummaryText(summaryData.extract);
+    if (!isUsefulSummaryText(extract)) continue;
+
+    const combined =
+      `${typeof summaryData.description === "string" ? summaryData.description : ""} ${extract}`.toLowerCase();
+    const isBookTopic = [
+      "novel",
+      "book",
+      "memoir",
+      "fiction",
+      "fantasy",
+      "thriller",
+      "mystery",
+      "romance",
+      "written by",
+      "published",
+    ].some((kw) => combined.includes(kw));
+    if (!isBookTopic) continue;
+
+    if (lookup.authors.length > 0) {
+      const extractNorm = normalizeMatchTokens(extract);
+      const authorFound = lookup.authors.some((author) => {
+        const tokens = normalizeMatchTokens(author)
+          .split(" ")
+          .filter((t) => t.length >= 3);
+        const last = tokens[tokens.length - 1];
+        return Boolean(last && extractNorm.includes(last));
+      });
+      if (!authorFound) continue;
+    }
+
+    return extract;
+  }
+
+  return "";
 }
 
 export async function getBookCoverByISBN(lookup: BookDescriptionLookup): Promise<string> {
+  const cleanAuthors = lookup.authors.filter(
+    (author) => author.trim() && !/^(unknown author|author unknown)$/i.test(author.trim()),
+  );
   const params = new URLSearchParams();
   if (lookup.isbn13) params.set("isbn13", lookup.isbn13);
   if (lookup.title) params.set("title", lookup.title);
-  for (const author of lookup.authors.slice(0, 5)) {
+  for (const author of cleanAuthors.slice(0, 5)) {
     params.append("author", author);
   }
-  const response = await apiRequest(
-    `/api/v1/books/cover?${params.toString()}`,
-    bookCoverResponseSchema,
-  );
-  return response.data.cover_url;
+
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 4000);
+  try {
+    const response = await apiRequest(
+      `/api/v1/books/cover?${params.toString()}`,
+      bookCoverResponseSchema,
+      { signal: controller.signal },
+    );
+    if (response.data.cover_url) {
+      return response.data.cover_url;
+    }
+  } catch {
+    // Backend cover lookup unavailable or 404; fall back to direct Open Library cover search.
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+
+  const baseTitle = stripSubtitleFromTitle(lookup.title);
+  if (baseTitle.length >= 2) {
+    const olParams = new URLSearchParams({
+      title: baseTitle,
+      limit: "4",
+      fields: "key,title,author_name,cover_i,cover_edition_key",
+    });
+    if (cleanAuthors[0]) {
+      olParams.set("author", cleanAuthors[0]);
+    }
+    const olData = (await fetchJsonSafe(
+      `https://openlibrary.org/search.json?${olParams.toString()}`,
+      4000,
+    )) as {
+      docs?: Array<{
+        title?: unknown;
+        author_name?: unknown;
+        cover_i?: unknown;
+        cover_edition_key?: unknown;
+      }>;
+    } | null;
+    const docs = Array.isArray(olData?.docs) ? olData.docs : [];
+    for (const doc of docs) {
+      if (
+        !bookCandidateMatches(
+          { title: lookup.title, authors: cleanAuthors },
+          doc.title,
+          doc.author_name,
+        )
+      ) {
+        continue;
+      }
+      if (typeof doc.cover_i === "number" && doc.cover_i > 0) {
+        return `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg?default=false`;
+      }
+      if (typeof doc.cover_edition_key === "string" && doc.cover_edition_key.trim()) {
+        return `https://covers.openlibrary.org/b/olid/${doc.cover_edition_key.trim()}-M.jpg?default=false`;
+      }
+    }
+  }
+
+  if (lookup.isbn13?.trim()) {
+    const isbnDigits = lookup.isbn13.replace(/[^0-9]/g, "");
+    if (isbnDigits.length === 13) {
+      return `https://covers.openlibrary.org/b/isbn/${isbnDigits}-M.jpg?default=false`;
+    }
+  }
+
+  throw new Error("Book cover unavailable");
 }
 
 export async function discoverBooks(): Promise<DiscoverSections> {
@@ -325,20 +650,25 @@ export async function searchBooks(
 
   // The backend requires two characters; one-character autocomplete queries go straight to Open Library.
   if (trimmed.length >= 2) {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 4500);
     try {
-      const result = await apiRequest(`/api/v1/books/search?${params}`, searchResponseSchema);
+      const result = await apiRequest(`/api/v1/books/search?${params}`, searchResponseSchema, {
+        signal: controller.signal,
+      });
       if (result.data && result.data.length > 0) {
         return result;
       }
     } catch {
       // Backend search failed or timed out, will fall back gracefully
+    } finally {
+      globalThis.clearTimeout(timer);
     }
   }
 
-  // 2. Direct client fallback to Open Library Search
+  // 2. Direct client fallback to Open Library Search (omitting massive isbn arrays cuts latency ~2x)
   try {
-    // Open Library Solr search fields: do NOT pass 'subtitle' as it causes 422 Unprocessable Entity
-    const olUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&page=${page}&limit=${limit}&fields=key,title,author_name,first_publish_year,cover_i,isbn`;
+    const olUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&page=${page}&limit=${limit}&fields=key,title,author_name,first_publish_year,cover_i,cover_edition_key`;
 
     let res = await fetch(olUrl);
 
@@ -355,21 +685,26 @@ export async function searchBooks(
       const books: Book[] = docs.map((doc: Record<string, unknown>, index: number) => {
         const rawKey = typeof doc.key === "string" ? doc.key : `/works/OL${index}W`;
         const cleanId = rawKey.replace("/works/", "");
-        const isbns = Array.isArray(doc.isbn) ? (doc.isbn as string[]) : [];
+        const coverEditionKey =
+          typeof doc.cover_edition_key === "string" ? doc.cover_edition_key.trim() : "";
+
+        let coverUrl: string | undefined;
+        if (typeof doc.cover_i === "number" && doc.cover_i > 0) {
+          coverUrl = `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg?default=false`;
+        } else if (coverEditionKey) {
+          coverUrl = `https://covers.openlibrary.org/b/olid/${coverEditionKey}-M.jpg?default=false`;
+        }
 
         return {
           id: cleanId,
           open_library_key: rawKey,
-          isbn13: isbns[0],
+          isbn13: undefined,
           title: typeof doc.title === "string" ? doc.title : "Untitled",
           subtitle: typeof doc.subtitle === "string" ? doc.subtitle : undefined,
           authors: Array.isArray(doc.author_name)
             ? (doc.author_name as string[])
             : ["Unknown Author"],
-          cover_url:
-            typeof doc.cover_i === "number"
-              ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
-              : undefined,
+          cover_url: coverUrl,
           published_year:
             typeof doc.first_publish_year === "number" ? doc.first_publish_year : undefined,
           description: undefined,
@@ -454,7 +789,7 @@ export async function getBook(bookID: string): Promise<Book> {
   const isWork = /^OL\d+W$/i.test(cleanId) || bookID.includes("/works/");
   const isEdition = /^OL\d+M$/i.test(cleanId) || bookID.includes("/books/");
 
-  if (isWork || cleanId.startsWith("OL")) {
+  if (isWork || (cleanId.startsWith("OL") && !isEdition)) {
     try {
       const workKey = isWork
         ? `/works/${cleanId}`
@@ -471,18 +806,8 @@ export async function getBook(bookID: string): Promise<Book> {
           const subtitle = typeof data.subtitle === "string" ? data.subtitle : undefined;
 
           // Description
-          let desc: string | undefined = undefined;
-          if (typeof data.description === "string") {
-            desc = data.description;
-          } else if (data.description && typeof data.description.value === "string") {
-            desc = data.description.value;
-          }
-          if (desc) {
-            desc = desc
-              .trim()
-              .replace(/^["']|["']$/g, "")
-              .trim();
-          }
+          const rawDesc = extractOpenLibraryTextField(data.description);
+          const desc = isUsefulSummaryText(rawDesc) ? rawDesc : undefined;
 
           // Cover resolution
           let coverId: number | undefined;
@@ -615,6 +940,26 @@ export async function getBook(bookID: string): Promise<Book> {
         }
         if (authorNames.length === 0) authorNames = ["Author Unknown"];
 
+        let desc: string | undefined = undefined;
+        const editionDesc = extractOpenLibraryTextField(data.description);
+        if (isUsefulSummaryText(editionDesc)) {
+          desc = editionDesc;
+        }
+        const linkedWorkKey = Array.isArray(data.works)
+          ? (data.works as Array<{ key?: unknown }>).find((w) => typeof w?.key === "string")?.key
+          : undefined;
+        if (!desc && typeof linkedWorkKey === "string") {
+          const workData = (await fetchJsonSafe(
+            `https://openlibrary.org${linkedWorkKey}.json`,
+          )) as {
+            description?: unknown;
+          } | null;
+          if (workData) {
+            const workDesc = extractOpenLibraryTextField(workData.description);
+            if (isUsefulSummaryText(workDesc)) desc = workDesc;
+          }
+        }
+
         const isbnList = Array.isArray(data.isbn_13)
           ? data.isbn_13
           : Array.isArray(data.isbn)
@@ -634,7 +979,7 @@ export async function getBook(bookID: string): Promise<Book> {
           author_keys: authorKeys,
           cover_url: coverUrl,
           published_year: publishedYear,
-          description: undefined,
+          description: desc,
           open_library_url: `https://openlibrary.org/books/${cleanId}`,
           metadata_synced_at: new Date().toISOString(),
           created_at: new Date().toISOString(),

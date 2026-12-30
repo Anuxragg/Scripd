@@ -3,11 +3,13 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useCurrentUser, useLogout } from "@/features/auth/hooks";
 import { useFeed } from "@/features/feed/hooks";
 import { useFollowers, useProfile } from "@/features/profile/hooks";
 import { useClientStorage } from "@/lib/useClientStorage";
+
+const EMPTY_READ_IDS: string[] = [];
 
 interface NotificationItem {
   id: string;
@@ -71,60 +73,62 @@ export function SiteHeader({
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationTab, setNotificationTab] = useState<"all" | "updates" | "activity">("all");
   const readNotificationsKey = `scripd_notifications_read_${profile?.username?.toLowerCase() ?? "guest"}`;
-  const [readIds, setReadIds] = useClientStorage<string[]>(readNotificationsKey, []);
+  const [readIds, setReadIds] = useClientStorage<string[]>(readNotificationsKey, EMPTY_READ_IDS);
   const notificationsRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
 
   // Derive notifications from followers + followed-user reading activity
-  const followerItems = profile && followersQuery.data ? followersQuery.data : [];
+  const allNotifications = useMemo(() => {
+    const followerItems = profile && followersQuery.data ? followersQuery.data : [];
 
-  const followNotifications: NotificationItem[] = followerItems.map((follower) => ({
-    id: `follow-${follower.id}-${follower.followed_at}`,
-    type: "follow",
-    user: {
-      username: follower.username,
-      display_name: follower.display_name || follower.username,
-      avatar_url: follower.avatar_url || undefined,
-    },
-    content: "started following you",
-    targetUrl: `/u/${follower.username}`,
-    createdAt: formatTimeAgo(follower.followed_at),
-    timestamp: new Date(follower.followed_at).getTime() || 0,
-  }));
-
-  const feedItems =
-    profile && feedQuery.data ? feedQuery.data.pages.flatMap((page) => page.items) : [];
-
-  const activityNotifications: NotificationItem[] = feedItems.map((item) => {
-    let actionText = `logged "${item.book.title}"`;
-    if (item.status === "read") {
-      actionText = item.rating
-        ? `read and rated "${item.book.title}" ${item.rating}★`
-        : `finished reading "${item.book.title}"`;
-    } else if (item.status === "reading") {
-      actionText = `started reading "${item.book.title}"`;
-    } else if (item.status === "want_to_read") {
-      actionText = `wants to read "${item.book.title}"`;
-    }
-
-    return {
-      id: item.id,
-      type: "activity",
+    const followNotifications: NotificationItem[] = followerItems.map((follower) => ({
+      id: `follow-${follower.id}-${follower.followed_at}`,
+      type: "follow",
       user: {
-        username: item.user.username,
-        display_name: item.user.display_name,
-        avatar_url: item.user.avatar_url,
+        username: follower.username,
+        display_name: follower.display_name || follower.username,
+        avatar_url: follower.avatar_url || undefined,
       },
-      content: actionText,
-      targetUrl: `/books/${item.book.id}`,
-      createdAt: formatTimeAgo(item.created_at),
-      timestamp: new Date(item.created_at).getTime() || 0,
-    };
-  });
+      content: "started following you",
+      targetUrl: `/u/${follower.username}`,
+      createdAt: formatTimeAgo(follower.followed_at),
+      timestamp: new Date(follower.followed_at).getTime() || 0,
+    }));
 
-  const allNotifications = [...followNotifications, ...activityNotifications].sort(
-    (a, b) => b.timestamp - a.timestamp,
-  );
+    const feedItems =
+      profile && feedQuery.data ? feedQuery.data.pages.flatMap((page) => page.items) : [];
+
+    const activityNotifications: NotificationItem[] = feedItems.map((item) => {
+      let actionText = `logged "${item.book.title}"`;
+      if (item.status === "read") {
+        actionText = item.rating
+          ? `read and rated "${item.book.title}" ${item.rating}★`
+          : `finished reading "${item.book.title}"`;
+      } else if (item.status === "reading") {
+        actionText = `started reading "${item.book.title}"`;
+      } else if (item.status === "want_to_read") {
+        actionText = `wants to read "${item.book.title}"`;
+      }
+
+      return {
+        id: item.id,
+        type: "activity",
+        user: {
+          username: item.user.username,
+          display_name: item.user.display_name,
+          avatar_url: item.user.avatar_url,
+        },
+        content: actionText,
+        targetUrl: `/books/${item.book.id}`,
+        createdAt: formatTimeAgo(item.created_at),
+        timestamp: new Date(item.created_at).getTime() || 0,
+      };
+    });
+
+    return [...followNotifications, ...activityNotifications].sort(
+      (a, b) => b.timestamp - a.timestamp,
+    );
+  }, [profile, followersQuery.data, feedQuery.data]);
   const filteredNotifications = allNotifications.filter((n) => {
     if (notificationTab === "updates")
       return n.type === "like" || n.type === "follow" || n.type === "comment";
@@ -134,13 +138,21 @@ export function SiteHeader({
 
   const unreadCount = allNotifications.filter((n) => !readIds.includes(n.id)).length;
 
-  function markAllAsRead() {
-    setReadIds(allNotifications.map((n) => n.id));
-  }
-
-  function markAsRead(id: string) {
-    setReadIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
-  }
+  const markAllAsRead = useCallback(() => {
+    if (allNotifications.length === 0) return;
+    setReadIds((prev) => {
+      const nextSet = new Set(prev);
+      let added = false;
+      for (const item of allNotifications) {
+        if (!nextSet.has(item.id)) {
+          nextSet.add(item.id);
+          added = true;
+        }
+      }
+      if (!added) return prev;
+      return Array.from(nextSet).slice(-200);
+    });
+  }, [allNotifications, setReadIds]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -148,6 +160,9 @@ export function SiteHeader({
         setBrowseMenuOpen(false);
       }
       if (notificationsRef.current && !notificationsRef.current.contains(event.target as Node)) {
+        if (notificationsOpen) {
+          markAllAsRead();
+        }
         setNotificationsOpen(false);
       }
       if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) {
@@ -158,7 +173,7 @@ export function SiteHeader({
     return () => {
       document.removeEventListener("mousedown", handleClickOutside);
     };
-  }, []);
+  }, [notificationsOpen, markAllAsRead]);
 
   function handleSearchSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -326,7 +341,9 @@ export function SiteHeader({
                 <button
                   type="button"
                   onClick={() => {
-                    setNotificationsOpen((prev) => !prev);
+                    const nextOpen = !notificationsOpen;
+                    markAllAsRead();
+                    setNotificationsOpen(nextOpen);
                     setBrowseMenuOpen(false);
                     setSearchOpen(false);
                     setUserMenuOpen(false);
@@ -335,7 +352,9 @@ export function SiteHeader({
                     notificationsOpen ? "text-[#40bcf4]" : "text-white hover:text-white/80"
                   }`}
                   title="Notifications"
-                  aria-label="Notifications"
+                  aria-label={
+                    unreadCount > 0 ? `Notifications (${unreadCount} unread)` : "Notifications"
+                  }
                 >
                   <svg
                     className="h-5 w-5 sm:h-5.25 sm:w-5.25"
@@ -350,8 +369,13 @@ export function SiteHeader({
                     <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
                     <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
                   </svg>
-                  {unreadCount > 0 && (
-                    <span className="absolute top-0 right-0 h-2 w-2 rounded-full bg-[#00e054] ring-2 ring-[#050505]" />
+                  {unreadCount > 0 && !notificationsOpen && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-1 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00e054] px-1 text-[10px] font-bold leading-none tracking-normal normal-case tabular-nums text-[#050505] ring-2 ring-[#080808]"
+                    >
+                      {unreadCount > 99 ? "99+" : unreadCount}
+                    </span>
                   )}
                 </button>
 
@@ -454,7 +478,7 @@ export function SiteHeader({
                                 key={n.id}
                                 href={n.targetUrl}
                                 onClick={() => {
-                                  markAsRead(n.id);
+                                  markAllAsRead();
                                   setNotificationsOpen(false);
                                 }}
                                 className={`flex items-start gap-3 px-5 py-3.5 transition hover:bg-[#171c24] group ${

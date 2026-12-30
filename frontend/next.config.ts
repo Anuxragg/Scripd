@@ -11,6 +11,11 @@ const nextConfig: NextConfig = {
       },
       {
         protocol: "https",
+        hostname: "*.mzstatic.com",
+        pathname: "/**",
+      },
+      {
+        protocol: "https",
         hostname: "books.google.com",
         pathname: "/**",
       },

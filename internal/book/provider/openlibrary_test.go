@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/scripd-app/scripd/internal/book"
 	"github.com/stretchr/testify/require"
 )
 
@@ -94,4 +95,49 @@ func TestNormalizeISBN13ValidatesCheckDigit(t *testing.T) {
 
 func TestEscapeSolrQueryPreventsUserOperatorsFromBecomingQuerySyntax(t *testing.T) {
 	require.Equal(t, `C\+\+ \(film\)`, escapeSolrQuery("C++ (film)"))
+}
+
+func TestOpenLibraryLookupResolvesWorkDescription(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/search.json":
+			_, _ = w.Write([]byte(`{
+				"docs": [
+					{
+						"key": "/works/OL999W",
+						"title": "Dune",
+						"author_name": ["Frank Herbert"],
+						"cover_i": 555
+					}
+				]
+			}`))
+		case "/works/OL999W.json":
+			_, _ = w.Write([]byte(`{
+				"description": {
+					"type": "/type/text",
+					"value": "Set on the [desert planet](https://openlibrary.org/subjects/dune) Arrakis, following Paul Atreides."
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOpenLibrary(server.Client(), server.URL+"/search.json")
+	result, err := client.Lookup(context.Background(), book.DescriptionLookup{
+		Title:   "Dune: Deluxe Edition",
+		Authors: []string{"Frank Herbert"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "open_library", result.Source)
+	require.Equal(t, "Set on the desert planet Arrakis, following Paul Atreides.", result.Description)
+
+	coverURL, err := client.LookupCover(context.Background(), book.DescriptionLookup{
+		Title:   "Dune: Deluxe Edition",
+		Authors: []string{"Frank Herbert"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "https://covers.openlibrary.org/b/id/555-M.jpg?default=false", coverURL)
 }

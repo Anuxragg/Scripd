@@ -81,6 +81,8 @@ func (s *Service) Discover(ctx context.Context) (book.DiscoverSections, error) {
 	literaryRaw := used.take(buildGenreCandidates(appleAll, pools.googleGenres[2], pools.olRecentGenres[2], pools.olBroadGenres[2], currentYear, "fiction & literature", "literary", "historical"), 5)
 	romanceRaw := used.take(buildGenreCandidates(appleAll, pools.googleGenres[3], pools.olRecentGenres[3], pools.olBroadGenres[3], currentYear, "romance"), 5)
 
+	s.enrichDiscoverDescriptions(ctx, talkRaw, editorsRaw, sciFiRaw, mysteryRaw, literaryRaw, romanceRaw)
+
 	sections := book.DiscoverSections{
 		TalkOfTheTown:   s.persistDiscoverSlice(ctx, talkRaw),
 		EditorsPick:     s.persistDiscoverSlice(ctx, editorsRaw),
@@ -262,6 +264,62 @@ func (s *Service) persistDiscoverSlice(ctx context.Context, items []book.Importe
 		}
 	}
 	return out
+}
+
+func (s *Service) enrichDiscoverDescriptions(ctx context.Context, slicesBySection ...[]book.ImportedBook) {
+	if !s.hasDescriptionProviders() {
+		return
+	}
+	var targets []*book.ImportedBook
+	for _, section := range slicesBySection {
+		for idx := range section {
+			item := &section[idx]
+			if item.Description == nil || strings.TrimSpace(*item.Description) == "" {
+				targets = append(targets, item)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	enrichCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	sem := make(chan struct{}, discoverUpsertWorkers)
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(imp *book.ImportedBook) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-enrichCtx.Done():
+				return
+			}
+			var isbn string
+			if imp.ISBN13 != nil {
+				isbn = normalizeISBN13(*imp.ISBN13)
+			}
+			authors := imp.Authors
+			if len(authors) > 5 {
+				authors = authors[:5]
+			}
+			res, err := s.resolveDescription(enrichCtx, book.DescriptionLookup{
+				Title:   imp.Title,
+				Authors: authors,
+				ISBN13:  isbn,
+			})
+			if err != nil {
+				return
+			}
+			if desc := strings.TrimSpace(res.Description); desc != "" {
+				imp.Description = &desc
+			}
+		}(target)
+	}
+	wg.Wait()
 }
 
 func buildGenreCandidates(

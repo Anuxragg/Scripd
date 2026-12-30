@@ -28,9 +28,11 @@ var (
 )
 
 const (
-	DefaultLimit = 12
-	MaximumLimit = 20
-	MaximumPage  = 1000
+	DefaultLimit        = 12
+	MaximumLimit        = 20
+	MaximumPage         = 1000
+	searchCacheTTL      = 5 * time.Minute
+	searchUpsertWorkers = 6
 )
 
 type provider interface {
@@ -56,8 +58,17 @@ type descriptionCacheRepository interface {
 	UpsertDescriptionCache(context.Context, book.DescriptionCacheEntry) error
 }
 
+type storedDescriptionRepository interface {
+	FindStoredDescription(context.Context, book.DescriptionLookup) (string, error)
+	BackfillDescription(context.Context, book.DescriptionLookup, string) error
+}
+
 type appleChartProvider interface {
 	FetchChart(context.Context, string, int) ([]book.ImportedBook, error)
+}
+
+type appleSearchProvider interface {
+	SearchCatalog(context.Context, string, int) ([]book.ImportedBook, error)
 }
 
 type googleCatalogProvider interface {
@@ -69,21 +80,30 @@ type sortedProvider interface {
 }
 
 type Service struct {
-	provider            provider
-	repository          repository
-	descriptionProvider descriptionProvider
-	coverProvider       coverProvider
-	appleProvider       appleChartProvider
-	googleCatalog       googleCatalogProvider
-	coverCacheMu        sync.Mutex
-	coverCache          map[string]coverCacheEntry
-	discoverCacheMu     sync.Mutex
-	discoverFetchMu     sync.Mutex
-	discoverCache       *discoverCacheEntry
+	provider                  provider
+	repository                repository
+	descriptionProvider       descriptionProvider
+	extraDescriptionProviders []descriptionProvider
+	coverProvider             coverProvider
+	extraCoverProviders       []coverProvider
+	appleProvider             appleChartProvider
+	googleCatalog             googleCatalogProvider
+	coverCacheMu              sync.Mutex
+	coverCache                map[string]coverCacheEntry
+	searchCacheMu             sync.Mutex
+	searchCache               map[string]searchCacheEntry
+	discoverCacheMu           sync.Mutex
+	discoverFetchMu           sync.Mutex
+	discoverCache             *discoverCacheEntry
 }
 
 type coverCacheEntry struct {
 	url       string
+	expiresAt time.Time
+}
+
+type searchCacheEntry struct {
+	page      SearchPage
 	expiresAt time.Time
 }
 
@@ -102,7 +122,12 @@ type SearchPage struct {
 }
 
 func New(provider provider, repository repository, descriptionProviders ...descriptionProvider) *Service {
-	service := &Service{provider: provider, repository: repository, coverCache: make(map[string]coverCacheEntry)}
+	service := &Service{
+		provider:    provider,
+		repository:  repository,
+		coverCache:  make(map[string]coverCacheEntry),
+		searchCache: make(map[string]searchCacheEntry),
+	}
 	if len(descriptionProviders) > 0 {
 		service.descriptionProvider = descriptionProviders[0]
 		service.coverProvider, _ = descriptionProviders[0].(coverProvider)
@@ -116,10 +141,69 @@ func (s *Service) SetAppleBooks(apple appleChartProvider) {
 	s.appleProvider = apple
 }
 
+// AddDescriptionProviders registers additional ordered fallback summary providers.
+func (s *Service) AddDescriptionProviders(providers ...descriptionProvider) {
+	for _, p := range providers {
+		if p != nil {
+			s.extraDescriptionProviders = append(s.extraDescriptionProviders, p)
+		}
+	}
+}
+
+// AddCoverProviders registers additional ordered fallback cover lookup providers.
+func (s *Service) AddCoverProviders(providers ...coverProvider) {
+	for _, p := range providers {
+		if p != nil {
+			s.extraCoverProviders = append(s.extraCoverProviders, p)
+		}
+	}
+}
+
+func (s *Service) hasDescriptionProviders() bool {
+	if s.descriptionProvider != nil {
+		return true
+	}
+	return len(s.extraDescriptionProviders) > 0
+}
+
+func (s *Service) allDescriptionProviders() []descriptionProvider {
+	out := make([]descriptionProvider, 0, 1+len(s.extraDescriptionProviders))
+	if s.descriptionProvider != nil {
+		out = append(out, s.descriptionProvider)
+	}
+	out = append(out, s.extraDescriptionProviders...)
+	return out
+}
+
 func (s *Service) Search(ctx context.Context, query string, page, limit int) (SearchPage, error) {
 	query = strings.Join(strings.Fields(query), " ")
 	if utf8.RuneCountInString(query) < 2 || utf8.RuneCountInString(query) > 120 || page < 1 || page > MaximumPage || limit < 1 || limit > MaximumLimit {
 		return SearchPage{}, ErrInvalidInput
+	}
+
+	cacheKey := fmt.Sprintf("%s\x00%d\x00%d", strings.ToLower(query), page, limit)
+	now := time.Now()
+	s.searchCacheMu.Lock()
+	if cached, ok := s.searchCache[cacheKey]; ok && now.Before(cached.expiresAt) {
+		s.searchCacheMu.Unlock()
+		return cached.page, nil
+	}
+	s.searchCacheMu.Unlock()
+
+	// Concurrently look up fast Apple Books covers so Open Library results use fast CDN images when matched.
+	var appleCh chan []book.ImportedBook
+	if appleSearcher, ok := s.appleProvider.(appleSearchProvider); ok {
+		appleCh = make(chan []book.ImportedBook, 1)
+		go func() {
+			appleCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			items, err := appleSearcher.SearchCatalog(appleCtx, query, limit)
+			if err != nil {
+				appleCh <- nil
+				return
+			}
+			appleCh <- items
+		}()
 	}
 
 	providerResult, providerErr := s.provider.Search(ctx, query, page, limit)
@@ -137,27 +221,126 @@ func (s *Service) Search(ctx context.Context, query string, page, limit int) (Se
 		}, nil
 	}
 
-	books := make([]book.Book, 0, len(providerResult.Books))
+	var appleItems []book.ImportedBook
+	if appleCh != nil {
+		select {
+		case appleItems = <-appleCh:
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	uniqueImports := make([]book.ImportedBook, 0, len(providerResult.Books))
 	seen := make(map[string]struct{}, len(providerResult.Books))
 	for _, imported := range providerResult.Books {
 		if _, exists := seen[imported.OpenLibraryKey]; exists {
 			continue
 		}
 		seen[imported.OpenLibraryKey] = struct{}{}
-		persisted, err := s.repository.Upsert(ctx, imported)
-		if err != nil {
-			return SearchPage{}, fmt.Errorf("persist Open Library book: %w", err)
+		if len(appleItems) > 0 {
+			enrichFromAppleMatches(&imported, appleItems)
 		}
-		books = append(books, persisted)
+		uniqueImports = append(uniqueImports, imported)
 	}
+
+	books, err := s.persistSearchSlice(ctx, uniqueImports)
+	if err != nil {
+		return SearchPage{}, fmt.Errorf("persist Open Library book: %w", err)
+	}
+
 	total := providerResult.Total
 	if total < 0 {
 		total = 0
 	}
-	return SearchPage{
+	resultPage := SearchPage{
 		Books: books, Page: page, Limit: limit, Total: total,
 		HasMore: page*limit < total, Source: "open_library",
-	}, nil
+	}
+
+	s.searchCacheMu.Lock()
+	if len(s.searchCache) > 200 {
+		s.searchCache = make(map[string]searchCacheEntry)
+	}
+	s.searchCache[cacheKey] = searchCacheEntry{
+		page:      resultPage,
+		expiresAt: time.Now().Add(searchCacheTTL),
+	}
+	s.searchCacheMu.Unlock()
+
+	return resultPage, nil
+}
+
+func (s *Service) persistSearchSlice(ctx context.Context, items []book.ImportedBook) ([]book.Book, error) {
+	if len(items) == 0 {
+		return []book.Book{}, nil
+	}
+	results := make([]book.Book, len(items))
+	errs := make([]error, len(items))
+
+	sem := make(chan struct{}, searchUpsertWorkers)
+	var wg sync.WaitGroup
+	for idx, item := range items {
+		wg.Add(1)
+		go func(i int, imp book.ImportedBook) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
+			persisted, err := s.repository.Upsert(ctx, imp)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			results[i] = persisted
+		}(idx, item)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+func enrichFromAppleMatches(target *book.ImportedBook, appleItems []book.ImportedBook) {
+	targetTitle := normalizeDiscoverBaseTitle(target.Title)
+	if targetTitle == "" {
+		return
+	}
+	targetAuthor := ""
+	if len(target.Authors) > 0 {
+		targetAuthor = strings.ToLower(strings.TrimSpace(target.Authors[0]))
+	}
+	for _, candidate := range appleItems {
+		candTitle := normalizeDiscoverBaseTitle(candidate.Title)
+		if candTitle == "" || candTitle != targetTitle {
+			continue
+		}
+		if targetAuthor != "" && len(candidate.Authors) > 0 {
+			candAuthor := strings.ToLower(strings.TrimSpace(candidate.Authors[0]))
+			if !strings.Contains(candAuthor, targetAuthor) && !strings.Contains(targetAuthor, candAuthor) {
+				targetParts := strings.Fields(targetAuthor)
+				candParts := strings.Fields(candAuthor)
+				if len(targetParts) == 0 || len(candParts) == 0 || targetParts[len(targetParts)-1] != candParts[len(candParts)-1] {
+					continue
+				}
+			}
+		}
+		if candidate.CoverURL != nil && *candidate.CoverURL != "" {
+			cover := *candidate.CoverURL
+			target.CoverURL = &cover
+		}
+		if (target.Description == nil || *target.Description == "") && candidate.Description != nil && *candidate.Description != "" {
+			desc := *candidate.Description
+			target.Description = &desc
+		}
+		return
+	}
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (book.Book, error) {
@@ -170,6 +353,23 @@ func (s *Service) GetByID(ctx context.Context, id string) (book.Book, error) {
 	}
 	if err != nil {
 		return book.Book{}, fmt.Errorf("get book from catalog: %w", err)
+	}
+	if (result.Description == nil || strings.TrimSpace(*result.Description) == "") && s.hasDescriptionProviders() && strings.TrimSpace(result.Title) != "" {
+		var isbn string
+		if result.ISBN13 != nil {
+			isbn = *result.ISBN13
+		}
+		enrichCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		descRes, descErr := s.resolveDescription(enrichCtx, book.DescriptionLookup{
+			Title:   result.Title,
+			Authors: result.Authors,
+			ISBN13:  isbn,
+		})
+		cancel()
+		if descErr == nil && strings.TrimSpace(descRes.Description) != "" {
+			desc := strings.TrimSpace(descRes.Description)
+			result.Description = &desc
+		}
 	}
 	return result, nil
 }
@@ -191,8 +391,18 @@ func (s *Service) GetDescription(ctx context.Context, lookup book.DescriptionLoo
 	if rawISBN != "" && len(lookup.ISBN13) != 13 {
 		return book.DescriptionResult{}, ErrInvalidDescription
 	}
-	if s.descriptionProvider == nil {
+	if !s.hasDescriptionProviders() {
 		return book.DescriptionResult{}, ErrDescriptionUnavailable
+	}
+
+	return s.resolveDescription(ctx, lookup)
+}
+
+func (s *Service) resolveDescription(ctx context.Context, lookup book.DescriptionLookup) (book.DescriptionResult, error) {
+	if stored, ok := s.repository.(storedDescriptionRepository); ok {
+		if existing, err := stored.FindStoredDescription(ctx, lookup); err == nil && existing != "" {
+			return book.DescriptionResult{Description: existing, Source: "catalog"}, nil
+		}
 	}
 
 	key := descriptionLookupKey(lookup)
@@ -201,37 +411,66 @@ func (s *Service) GetDescription(ctx context.Context, lookup book.DescriptionLoo
 		if err != nil {
 			return book.DescriptionResult{}, fmt.Errorf("get cached book description: %w", err)
 		}
-		if found {
-			return book.DescriptionResult{Description: cached.Description, Source: cached.Source}, nil
+		if found && strings.TrimSpace(cached.Description) != "" {
+			return book.DescriptionResult{Description: strings.TrimSpace(cached.Description), Source: cached.Source}, nil
 		}
 	}
 
-	result, err := s.descriptionProvider.Lookup(ctx, lookup)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return book.DescriptionResult{}, err
+	providers := s.allDescriptionProviders()
+	anyProviderOK := false
+	var lastErr error
+	lastSource := "google_books"
+
+	for _, dp := range providers {
+		res, err := callDescriptionProvider(ctx, dp, lookup)
+		if err != nil {
+			lastErr = err
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return book.DescriptionResult{}, ctx.Err()
+			}
+			continue
 		}
-		return book.DescriptionResult{}, fmt.Errorf("%w: %w", ErrDescriptionUnavailable, err)
+		anyProviderOK = true
+		if res.Source != "" {
+			lastSource = res.Source
+		}
+		desc := strings.TrimSpace(res.Description)
+		if desc == "" {
+			continue
+		}
+		source := res.Source
+		if source == "" {
+			source = "google_books"
+		}
+		if cache, ok := s.repository.(descriptionCacheRepository); ok {
+			entry := book.DescriptionCacheEntry{
+				LookupKey: key, Title: lookup.Title, Authors: lookup.Authors,
+				ISBN13: lookup.ISBN13, Description: desc,
+				Source: source, ExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+			}
+			if cacheErr := cache.UpsertDescriptionCache(ctx, entry); cacheErr != nil {
+				return book.DescriptionResult{}, fmt.Errorf("cache book description: %w", cacheErr)
+			}
+		}
+		if stored, ok := s.repository.(storedDescriptionRepository); ok {
+			_ = stored.BackfillDescription(ctx, lookup, desc)
+		}
+		return book.DescriptionResult{Description: desc, Source: source}, nil
 	}
-	result.Description = strings.TrimSpace(result.Description)
-	if result.Source == "" {
-		result.Source = "google_books"
+
+	if !anyProviderOK && lastErr != nil {
+		if errors.Is(lastErr, context.DeadlineExceeded) {
+			return book.DescriptionResult{}, lastErr
+		}
+		return book.DescriptionResult{}, fmt.Errorf("%w: %w", ErrDescriptionUnavailable, lastErr)
 	}
-	if cache, ok := s.repository.(descriptionCacheRepository); ok {
-		lifetime := 30 * 24 * time.Hour
-		if result.Description == "" {
-			lifetime = 12 * time.Hour
-		}
-		entry := book.DescriptionCacheEntry{
-			LookupKey: key, Title: lookup.Title, Authors: lookup.Authors,
-			ISBN13: lookup.ISBN13, Description: result.Description,
-			Source: result.Source, ExpiresAt: time.Now().Add(lifetime),
-		}
-		if err := cache.UpsertDescriptionCache(ctx, entry); err != nil {
-			return book.DescriptionResult{}, fmt.Errorf("cache book description: %w", err)
-		}
-	}
-	return result, nil
+	return book.DescriptionResult{Source: lastSource}, nil
+}
+
+func callDescriptionProvider(ctx context.Context, dp descriptionProvider, lookup book.DescriptionLookup) (book.DescriptionResult, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return dp.Lookup(attemptCtx, lookup)
 }
 
 func (s *Service) GetCover(ctx context.Context, lookup book.DescriptionLookup) (string, error) {
@@ -251,7 +490,7 @@ func (s *Service) GetCover(ctx context.Context, lookup book.DescriptionLookup) (
 	if rawISBN != "" && len(lookup.ISBN13) != 13 {
 		return "", ErrInvalidCoverLookup
 	}
-	if s.coverProvider == nil {
+	if s.coverProvider == nil && len(s.extraCoverProviders) == 0 {
 		return "", ErrCoverUnavailable
 	}
 
@@ -267,20 +506,35 @@ func (s *Service) GetCover(ctx context.Context, lookup book.DescriptionLookup) (
 	}
 	s.coverCacheMu.Unlock()
 
-	coverURL, err := s.coverProvider.LookupCover(ctx, lookup)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return "", err
+	providers := make([]coverProvider, 0, 1+len(s.extraCoverProviders))
+	if s.coverProvider != nil {
+		providers = append(providers, s.coverProvider)
+	}
+	providers = append(providers, s.extraCoverProviders...)
+
+	var lastErr error
+	for _, cp := range providers {
+		coverCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		coverURL, err := cp.LookupCover(coverCtx, lookup)
+		cancel()
+		if err != nil {
+			lastErr = err
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
+				return "", ctx.Err()
+			}
+			continue
 		}
-		s.cacheCover(cacheKey, "", 15*time.Minute)
-		return "", ErrCoverUnavailable
+		if trimmed := strings.TrimSpace(coverURL); trimmed != "" {
+			s.cacheCover(cacheKey, trimmed, 24*time.Hour)
+			return trimmed, nil
+		}
 	}
-	if strings.TrimSpace(coverURL) == "" {
-		s.cacheCover(cacheKey, "", 15*time.Minute)
-		return "", ErrCoverUnavailable
+
+	if lastErr != nil && (errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, context.Canceled)) {
+		return "", lastErr
 	}
-	s.cacheCover(cacheKey, coverURL, 24*time.Hour)
-	return coverURL, nil
+	s.cacheCover(cacheKey, "", 5*time.Minute)
+	return "", ErrCoverUnavailable
 }
 
 func (s *Service) cacheCover(key, coverURL string, lifetime time.Duration) {

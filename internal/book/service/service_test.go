@@ -286,3 +286,161 @@ type stubDescAndGoogleCatalog struct {
 func (s *stubDescAndGoogleCatalog) Lookup(context.Context, book.DescriptionLookup) (book.DescriptionResult, error) {
 	return book.DescriptionResult{}, nil
 }
+
+type stubDescriptionFunc func(context.Context, book.DescriptionLookup) (book.DescriptionResult, error)
+
+func (f stubDescriptionFunc) Lookup(ctx context.Context, lookup book.DescriptionLookup) (book.DescriptionResult, error) {
+	return f(ctx, lookup)
+}
+
+type stubRepoWithDescriptionStore struct {
+	stubRepository
+	storedDesc     string
+	backfilledDesc string
+}
+
+func (s *stubRepoWithDescriptionStore) FindStoredDescription(context.Context, book.DescriptionLookup) (string, error) {
+	return s.storedDesc, nil
+}
+
+func (s *stubRepoWithDescriptionStore) BackfillDescription(_ context.Context, _ book.DescriptionLookup, description string) error {
+	s.backfilledDesc = description
+	return nil
+}
+
+func TestGetDescriptionFallsBackAcrossProvidersAndBackfillsCatalog(t *testing.T) {
+	repo := &stubRepoWithDescriptionStore{}
+	primary := stubDescriptionFunc(func(context.Context, book.DescriptionLookup) (book.DescriptionResult, error) {
+		return book.DescriptionResult{}, ErrDescriptionUnavailable
+	})
+	secondary := stubDescriptionFunc(func(context.Context, book.DescriptionLookup) (book.DescriptionResult, error) {
+		return book.DescriptionResult{Description: "Resolved from secondary provider.", Source: "apple_books"}, nil
+	})
+
+	svc := New(&stubProvider{}, repo, primary)
+	svc.AddDescriptionProviders(secondary)
+
+	res, err := svc.GetDescription(context.Background(), book.DescriptionLookup{
+		Title:   "Recent Release",
+		Authors: []string{"Jane Doe"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "apple_books", res.Source)
+	require.Equal(t, "Resolved from secondary provider.", res.Description)
+	require.Equal(t, "Resolved from secondary provider.", repo.backfilledDesc)
+
+	// Subsequent lookup returns stored catalog description directly without failing even if providers fail.
+	repo.storedDesc = "Resolved from secondary provider."
+	cachedRes, err := svc.GetDescription(context.Background(), book.DescriptionLookup{
+		Title:   "Recent Release",
+		Authors: []string{"Jane Doe"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "catalog", cachedRes.Source)
+	require.Equal(t, "Resolved from secondary provider.", cachedRes.Description)
+}
+
+func TestDiscoverEnrichesMissingDescriptionsBeforePersistence(t *testing.T) {
+	apple := &stubAppleProvider{}
+	cover := "https://covers.openlibrary.org/b/id/100-L.jpg"
+	ol := &stubProvider{
+		result: book.ProviderSearch{
+			Books: []book.ImportedBook{
+				{OpenLibraryKey: "OL99W", Title: "Needs Summary Book", Authors: []string{"Writer Z"}, CoverURL: &cover},
+			},
+		},
+	}
+	repo := &stubRepository{}
+	svc := New(ol, repo, stubDescriptionFunc(func(_ context.Context, lookup book.DescriptionLookup) (book.DescriptionResult, error) {
+		if lookup.Title == "Needs Summary Book" {
+			return book.DescriptionResult{Description: "A freshly enriched synopsis.", Source: "open_library"}, nil
+		}
+		return book.DescriptionResult{Description: "Chart synopsis.", Source: "apple_books"}, nil
+	}))
+	svc.SetAppleBooks(apple)
+
+	sections, err := svc.Discover(context.Background())
+	require.NoError(t, err)
+	var found *book.Book
+	for idx := range sections.TalkOfTheTown {
+		if sections.TalkOfTheTown[idx].Title == "Needs Summary Book" {
+			found = &sections.TalkOfTheTown[idx]
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.NotNil(t, found.Description)
+	require.Equal(t, "A freshly enriched synopsis.", *found.Description)
+}
+
+type stubCoverFunc func(context.Context, book.DescriptionLookup) (string, error)
+
+func (f stubCoverFunc) LookupCover(ctx context.Context, lookup book.DescriptionLookup) (string, error) {
+	return f(ctx, lookup)
+}
+
+type stubDescWithCover struct {
+	stubDescriptionFunc
+	cover stubCoverFunc
+}
+
+func (s *stubDescWithCover) LookupCover(ctx context.Context, lookup book.DescriptionLookup) (string, error) {
+	return s.cover(ctx, lookup)
+}
+
+type stubAppleSearchProvider struct {
+	stubAppleProvider
+}
+
+func (s *stubAppleSearchProvider) SearchCatalog(_ context.Context, _ string, _ int) ([]book.ImportedBook, error) {
+	fastCover := "https://is1-ssl.mzstatic.com/image/thumb/fast/600x900bb.jpg"
+	return []book.ImportedBook{
+		{Title: "Dune", Authors: []string{"Frank Herbert"}, CoverURL: &fastCover},
+	}, nil
+}
+
+func TestGetCoverFallsBackAcrossProviders(t *testing.T) {
+	svc := New(&stubProvider{}, &stubRepository{}, &stubDescWithCover{
+		stubDescriptionFunc: func(context.Context, book.DescriptionLookup) (book.DescriptionResult, error) {
+			return book.DescriptionResult{}, nil
+		},
+		cover: func(context.Context, book.DescriptionLookup) (string, error) {
+			return "", ErrCoverUnavailable
+		},
+	})
+	svc.AddCoverProviders(stubCoverFunc(func(context.Context, book.DescriptionLookup) (string, error) {
+		return "https://is1-ssl.mzstatic.com/image/thumb/fallback/600x900bb.jpg", nil
+	}))
+
+	coverURL, err := svc.GetCover(context.Background(), book.DescriptionLookup{
+		Title:   "Dune",
+		Authors: []string{"Frank Herbert"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "https://is1-ssl.mzstatic.com/image/thumb/fallback/600x900bb.jpg", coverURL)
+}
+
+func TestSearchEnrichesFastCoversAndCachesRepeatedQueries(t *testing.T) {
+	slowCover := "https://covers.openlibrary.org/b/id/123-L.jpg?default=false"
+	provider := &stubProvider{
+		result: book.ProviderSearch{
+			Total: 1,
+			Books: []book.ImportedBook{
+				{OpenLibraryKey: "OL893415W", Title: "Dune", Authors: []string{"Frank Herbert"}, CoverURL: &slowCover},
+			},
+		},
+	}
+	svc := New(provider, &stubRepository{})
+	svc.SetAppleBooks(&stubAppleSearchProvider{})
+
+	first, err := svc.Search(context.Background(), "Dune", 1, 12)
+	require.NoError(t, err)
+	require.Len(t, first.Books, 1)
+	require.NotNil(t, first.Books[0].CoverURL)
+	require.Equal(t, "https://is1-ssl.mzstatic.com/image/thumb/fast/600x900bb.jpg", *first.Books[0].CoverURL)
+
+	second, err := svc.Search(context.Background(), "dune", 1, 12)
+	require.NoError(t, err)
+	require.Len(t, second.Books, 1)
+	require.Equal(t, 1, provider.calls)
+}

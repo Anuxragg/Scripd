@@ -40,10 +40,11 @@ func NewAppleBooks(client *http.Client, baseURL string) *AppleBooks {
 	}
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	lookupURL := ""
-	if trimmed == "" {
+	switch trimmed {
+	case "":
 		trimmed = defaultAppleBooksBaseURL
 		lookupURL = defaultAppleLookupURL
-	} else if trimmed == defaultAppleBooksBaseURL {
+	case defaultAppleBooksBaseURL:
 		lookupURL = defaultAppleLookupURL
 	}
 	return &AppleBooks{

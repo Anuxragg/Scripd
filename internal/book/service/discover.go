@@ -197,7 +197,9 @@ func (s *Service) fetchDiscoverPools(ctx context.Context) discoverPools {
 		run(func() {
 			recentBS := s.searchOpenLibSorted(fetchCtx, recentBestsellerQuery, 20)
 			broadBS := s.searchOpenLibSorted(fetchCtx, "subject:bestsellers language:eng", 20)
-			pools.openLibBestsellers = append(recentBS, broadBS...)
+			pools.openLibBestsellers = make([]book.ImportedBook, 0, len(recentBS)+len(broadBS))
+			pools.openLibBestsellers = append(pools.openLibBestsellers, recentBS...)
+			pools.openLibBestsellers = append(pools.openLibBestsellers, broadBS...)
 		})
 
 		for i, spec := range discoverGenres {

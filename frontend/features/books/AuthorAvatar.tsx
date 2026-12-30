@@ -189,20 +189,26 @@ export function AuthorAvatar({
 
   return (
     <div
-      className={`relative h-20 w-20 sm:h-24 sm:w-24 rounded-full overflow-hidden border border-white/15 bg-linear-to-tr from-[#161a24] to-[#252c3c] flex items-center justify-center shadow-md group-hover:border-[#9333ea]/60 transition shrink-0 ${className}`}
+      className={`relative w-[100px] h-[100px] md:w-[120px] md:h-[120px] rounded-full overflow-hidden border border-white/15 bg-linear-to-tr from-[#161a24] to-[#252c3c] flex items-center justify-center shadow-md group-hover:border-[#9333ea]/60 transition shrink-0 ${className}`}
     >
       {photoUrl && !imgFailed ? (
-        <Image
-          src={photoUrl}
-          alt={name}
-          fill
-          unoptimized
-          sizes="96px"
-          onError={() => setImgFailed(true)}
-          className="object-cover object-top transition duration-300 group-hover:scale-105"
-        />
+        <>
+          <Image
+            src={photoUrl}
+            alt={name}
+            fill
+            unoptimized
+            sizes="(min-width: 768px) 120px, 100px"
+            onError={() => setImgFailed(true)}
+            className="object-cover object-top transition duration-300 group-hover:scale-105"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-white/0 group-hover:bg-white/10 transition-colors duration-300"
+          />
+        </>
       ) : (
-        <span className="font-bold text-lg sm:text-xl text-[#9ab] group-hover:text-white transition">
+        <span className="font-bold text-xl sm:text-2xl text-[#9ab] group-hover:text-white transition">
           {initials}
         </span>
       )}

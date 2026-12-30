@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getBookCoverByISBN } from "@/features/books/api";
 
 export function BookCover({
@@ -10,25 +10,36 @@ export function BookCover({
   isbn13,
   authors = [],
   className = "",
+  size = "card",
 }: {
   title: string;
   coverURL?: string;
   isbn13?: string;
   authors?: string[];
   className?: string;
+  size?: "card" | "detail";
 }) {
   const [fallback, setFallback] = useState<{ sourceKey: string; url?: string }>();
+  const [resolvingFallback, setResolvingFallback] = useState(false);
+  const [loadedURL, setLoadedURL] = useState<string>("");
   const lookupISBN = normalizeISBN13(isbn13) || (coverURL ? extractISBN13(coverURL) : undefined);
   const authorKey = authors
+    .filter((author) => author.trim() && !/^(unknown author|author unknown)$/i.test(author.trim()))
     .slice(0, 5)
     .map((author) => author.trim())
     .join("\u0000");
-  const lookupKey = coverURL || `missing:${lookupISBN || ""}:${title}:${authorKey}`;
-  const preferredCoverURL = optimizeBookCoverURL(coverURL);
+  const cleanAuthors = useMemo(() => (authorKey ? authorKey.split("\u0000") : []), [authorKey]);
+  const lookupKey = `${size}:${coverURL || `missing:${lookupISBN || ""}:${title}:${authorKey}`}`;
+  const preferredCoverURL = optimizeBookCoverURL(coverURL, size);
   const activeFallback = fallback?.sourceKey === lookupKey ? fallback : undefined;
   const displayedURL = activeFallback ? activeFallback.url : preferredCoverURL;
-  const canLookup = Boolean(lookupISBN || authors.some((author) => author.trim()));
+  const canLookup = Boolean(lookupISBN || title.trim().length >= 2);
   const attemptedLookupRef = useRef<string>("");
+  const failedURLsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    failedURLsRef.current.clear();
+  }, [lookupKey]);
 
   useEffect(() => {
     if (coverURL || !canLookup || activeFallback || attemptedLookupRef.current === lookupKey)
@@ -37,56 +48,90 @@ export function BookCover({
     let cancelled = false;
     const sourceKey = lookupKey;
     attemptedLookupRef.current = sourceKey;
-    void getBookCoverByISBN({ title, authors, isbn13: lookupISBN })
+    void getBookCoverByISBN({ title, authors: cleanAuthors, isbn13: lookupISBN })
       .then((fallbackURL) => {
         if (!cancelled && fallbackURL) {
-          const optimized = optimizeBookCoverURL(fallbackURL);
+          const optimized = optimizeBookCoverURL(fallbackURL, size);
           setFallback({ sourceKey, url: optimized });
         }
       })
       .catch(() => {
-        // Keep the title-based fallback when Google Books has no matching cover.
+        if (!cancelled) {
+          setFallback({ sourceKey, url: undefined });
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [activeFallback, authors, canLookup, coverURL, lookupISBN, lookupKey, title]);
+  }, [activeFallback, cleanAuthors, canLookup, coverURL, lookupISBN, lookupKey, size, title]);
 
   const handleImageError = (failedURL: string) => {
     const sourceKey = lookupKey;
-    // Set fallback to undefined URL so we display typographic fallback while/if fetching
-    setFallback({ sourceKey, url: undefined });
-    if (!canLookup) return;
+    failedURLsRef.current.add(failedURL);
 
-    void getBookCoverByISBN({ title, authors, isbn13: lookupISBN })
+    if (!canLookup) {
+      setFallback({ sourceKey, url: undefined });
+      return;
+    }
+
+    setResolvingFallback(true);
+    setFallback({ sourceKey, url: undefined });
+
+    void getBookCoverByISBN({ title, authors: cleanAuthors, isbn13: lookupISBN })
       .then((fallbackURL) => {
-        const optimized = optimizeBookCoverURL(fallbackURL);
-        if (optimized === failedURL) return;
+        const optimized = optimizeBookCoverURL(fallbackURL, size);
+        if (!optimized || failedURLsRef.current.has(optimized)) {
+          setResolvingFallback(false);
+          return;
+        }
         setFallback((current) =>
           current?.sourceKey === sourceKey ? { sourceKey, url: optimized } : current,
         );
+        setResolvingFallback(false);
       })
       .catch(() => {
-        // Keep the title-based fallback when Google Books has no matching cover.
+        setResolvingFallback(false);
       });
   };
 
+  const pendingMissingLookup = Boolean(!coverURL && canLookup && !activeFallback);
+  const isImageLoading =
+    Boolean(displayedURL && loadedURL !== displayedURL) ||
+    resolvingFallback ||
+    pendingMissingLookup;
+
   return (
     <div
-      className={`relative isolate overflow-hidden rounded-xl bg-[#e8e3d8] shadow-md shadow-[#25291f]/10 ${className}`}
+      className={`relative isolate overflow-hidden rounded-xl bg-[#161a22] shadow-md shadow-[#25291f]/10 ${className}`}
     >
+      {isImageLoading && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 animate-pulse bg-[linear-gradient(120deg,#161a22_25%,#1e2430_50%,#161a22_75%)]"
+        />
+      )}
       {displayedURL ? (
         <Image
           alt={`Cover of ${title}`}
-          className="object-cover"
+          className={`object-cover transition-opacity duration-200 ${
+            loadedURL === displayedURL ? "opacity-100" : "opacity-0"
+          }`}
+          decoding="async"
           fill
+          loading={size === "detail" ? "eager" : undefined}
           onError={() => handleImageError(displayedURL)}
-          sizes="(max-width: 640px) 38vw, (max-width: 1024px) 22vw, 180px"
+          onLoad={() => setLoadedURL(displayedURL)}
+          referrerPolicy="no-referrer"
+          sizes={
+            size === "detail"
+              ? "(max-width: 640px) 160px, 200px"
+              : "(max-width: 640px) 38vw, (max-width: 1024px) 22vw, 180px"
+          }
           src={displayedURL}
           unoptimized
         />
-      ) : (
+      ) : resolvingFallback || pendingMissingLookup ? null : (
         <div
           aria-label={`No cover available for ${title}`}
           className="absolute inset-0 flex flex-col justify-between bg-[linear-gradient(155deg,#71826d_0%,#365744_72%)] p-3 text-[#f5f0df] sm:p-4"
@@ -119,33 +164,45 @@ function extractISBN13(coverURL: string): string | undefined {
   return coverURL.match(/\/isbn\/(\d{13})(?:[-/.?]|$)/i)?.[1];
 }
 
-export function optimizeBookCoverURL(coverURL?: string): string | undefined {
+export function optimizeBookCoverURL(
+  coverURL?: string,
+  size: "card" | "detail" = "card",
+): string | undefined {
   if (!coverURL) {
     return undefined;
   }
 
-  // 1. Google Books cover optimization: remove edge curl distortion and request highest resolution zoom=0
+  // 1. Google Books cover optimization: remove edge curl distortion and use zoom=1 on cards or zoom=0 on detail
   if (/books\.google\.com/i.test(coverURL) || /\.googleusercontent\.com/i.test(coverURL)) {
     try {
       const parsed = new URL(coverURL);
       parsed.protocol = "https:";
       parsed.searchParams.delete("edge");
       if (parsed.searchParams.has("zoom")) {
-        parsed.searchParams.set("zoom", "0");
+        parsed.searchParams.set("zoom", size === "detail" ? "0" : "1");
       }
       return parsed.toString();
     } catch {
-      return coverURL.replace(/[?&]edge=curl/gi, "").replace(/zoom=[1-9]/gi, "zoom=0");
+      return coverURL
+        .replace(/[?&]edge=curl/gi, "")
+        .replace(/zoom=[0-9]+/gi, size === "detail" ? "zoom=0" : "zoom=1");
     }
   }
 
-  // 2. Open Library cover optimization: upgrade small/medium to -L.jpg and ensure ?default=false
+  // 2. Open Library covers: serve lightweight -M.jpg on grid cards (~3-5x lighter) and -L.jpg on detail pages
   if (/^https?:\/\/covers\.openlibrary\.org\/b\//i.test(coverURL)) {
-    let upgraded = coverURL.replace(/-[SM]\.jpg(?=[?#]|$)/i, "-L.jpg");
+    const suffix = size === "detail" ? "-L.jpg" : "-M.jpg";
+    let upgraded = coverURL.replace(/-[SML]\.jpg(?=[?#]|$)/i, suffix);
     if (!upgraded.includes("default=")) {
       upgraded += (upgraded.includes("?") ? "&" : "?") + "default=false";
     }
     return upgraded;
+  }
+
+  // 3. Apple Books CDN covers: serve 400x600bb on grid cards and 600x900bb on detail views
+  if (/\.mzstatic\.com\//i.test(coverURL)) {
+    const targetSize = size === "detail" ? "/600x900bb$1" : "/400x600bb$1";
+    return coverURL.replace(/\/\d+x\d+bb(\.[a-z0-9]+)$/i, targetSize);
   }
 
   return coverURL;

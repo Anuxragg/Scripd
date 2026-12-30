@@ -30,7 +30,7 @@ export function useBookDescription(
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ["books", "description", lookup.title, lookup.authors, lookup.isbn13],
+    queryKey: ["books", "description", "v2", lookup.title, lookup.authors, lookup.isbn13],
     queryFn: () => getBookDescription(lookup),
     enabled: enabled && lookup.title.trim().length >= 2,
     staleTime: 24 * 60 * 60_000,

@@ -164,13 +164,17 @@ export function BookDetailPage({
   const authorNames = authors.join(", ");
 
   const existingDescription = apiBook?.description?.trim() || knownMatch?.description?.trim();
+  const shouldLookupDescription =
+    !existingDescription &&
+    (Boolean(apiBook || knownMatch) ||
+      (!bookQuery.isLoading && fallbackTitle !== "Loading Book..."));
   const descriptionQuery = useBookDescription(
     {
       title,
       authors: authors.filter((author) => author !== "Author Unknown"),
       isbn13: apiBook?.isbn13 ?? knownMatch?.isbn13,
     },
-    !existingDescription && Boolean(apiBook || knownMatch),
+    shouldLookupDescription,
   );
 
   const publishedYear = apiBook?.published_year ?? knownMatch?.year ?? "Classic";
@@ -182,6 +186,18 @@ export function BookDetailPage({
   const description = useMemo(() => {
     return existingDescription || descriptionQuery.data?.trim() || "";
   }, [existingDescription, descriptionQuery.data]);
+
+  const fallbackSummary = useMemo(
+    () =>
+      buildFallbackBookSummary({
+        title,
+        subtitle,
+        authors,
+        publishedYear,
+        isbn13: apiBook?.isbn13 ?? knownMatch?.isbn13,
+      }),
+    [title, subtitle, authors, publishedYear, apiBook?.isbn13, knownMatch?.isbn13],
+  );
 
   // Derive contextual genre and topic tags based on actual book content
   const tags = useMemo(() => {
@@ -254,13 +270,14 @@ export function BookDetailPage({
           <div className="min-w-0 space-y-8">
             <div className="flex flex-col sm:flex-row items-start gap-6 sm:gap-8">
               {/* Book Cover Poster */}
-              <div className="shrink-0 w-36 sm:w-44 md:w-48 aspect-[2/3] rounded-2xl overflow-hidden shadow-2xl shadow-black/90 border border-white/10 ring-1 ring-black/80 bg-[#161922] self-start lg:sticky lg:top-24">
+              <div className="shrink-0 w-36 sm:w-44 md:w-48 aspect-[2/3] rounded-2xl overflow-hidden shadow-2xl shadow-black/90 border border-white/10 ring-1 ring-black/80 bg-[#161922] self-start sm:sticky sm:top-24">
                 <BookCover
                   className="h-full w-full object-cover"
                   coverURL={coverURL}
                   isbn13={apiBook?.isbn13 ?? knownMatch?.isbn13}
                   title={title}
                   authors={authors}
+                  size="detail"
                 />
               </div>
 
@@ -293,7 +310,7 @@ export function BookDetailPage({
                     {description ||
                       (descriptionQuery.isLoading
                         ? "Looking up the book overview…"
-                        : "Overview unavailable for this edition.")}
+                        : fallbackSummary)}
                   </p>
 
                   {/* Dynamic Genre / Subject Capsules */}
@@ -316,47 +333,51 @@ export function BookDetailPage({
                   <h2 className="book-overview-heading text-[20px] font-medium leading-[28px] text-[rgb(226,226,226)] tracking-normal">
                     {authors.length > 1 ? "Authors & Contributors" : "Writer"}
                   </h2>
-                  <div className="flex items-start gap-4 sm:gap-6 overflow-x-auto pb-2 no-scrollbar">
+                  <div className="flex items-start gap-2 md:gap-7 overflow-x-auto pb-2 no-scrollbar">
                     {authors.map((authorName, index) => {
                       const role = index === 0 ? "Author" : "Contributor";
 
                       return (
                         <div
                           key={`${authorName}-${index}`}
-                          className="flex flex-col items-center shrink-0 w-20 sm:w-24 text-center group"
+                          className="shrink-0 flex flex-col items-center gap-2 w-[120px] md:w-[130px] text-center group"
                         >
                           <AuthorAvatar name={authorName} olid={apiBook?.author_keys?.[index]} />
-                          <span
-                            className="font-semibold text-xs sm:text-sm text-white mt-2 truncate w-full"
-                            title={authorName}
-                          >
-                            {authorName}
-                          </span>
-                          <span className="text-[11px] text-zinc-400 truncate w-full mt-0.5">
-                            {role}
-                          </span>
+                          <div className="flex flex-col items-center gap-1">
+                            <span
+                              className="text-[12px] md:text-[15px] leading-[14px] md:leading-[18px] font-medium text-[#E2E2E2] text-center tracking-[0.1px] capitalize font-['Inter'] transition-colors duration-300 group-hover:text-white"
+                              title={authorName}
+                            >
+                              {authorName}
+                            </span>
+                            <span className="text-[10px] md:text-[13px] leading-[12px] md:leading-[16px] font-medium text-[#ABABAB] text-center tracking-[0.1px] capitalize font-['Inter'] transition-colors duration-300 group-hover:text-white">
+                              {role}
+                            </span>
+                          </div>
                         </div>
                       );
                     })}
                   </div>
                 </div>
-
-                {/* Reviews sit directly below the writer/contributors details. */}
-                <section className="mt-8 border-t border-white/5 pt-6">
-                  <BookReviewsSection
-                    bookID={bookID}
-                    bookTitle={title}
-                    bookCover={coverURL}
-                    bookAuthors={authors}
-                    bookYear={
-                      typeof publishedYear === "number" || /^\d{4}$/.test(String(publishedYear))
-                        ? String(publishedYear)
-                        : undefined
-                    }
-                  />
-                </section>
               </div>
             </div>
+
+            {/* Reviews sit directly below the writer/contributors details without extending the sticky cover bounds. */}
+            <section className="sm:pl-52 md:pl-56">
+              <div className="border-t border-white/5 pt-6">
+                <BookReviewsSection
+                  bookID={bookID}
+                  bookTitle={title}
+                  bookCover={coverURL}
+                  bookAuthors={authors}
+                  bookYear={
+                    typeof publishedYear === "number" || /^\d{4}$/.test(String(publishedYear))
+                      ? String(publishedYear)
+                      : undefined
+                  }
+                />
+              </div>
+            </section>
           </div>
 
           {/* Right Column: Rating Box & Where To Read */}
@@ -523,4 +544,28 @@ export function BookDetailPage({
       />
     </main>
   );
+}
+
+function buildFallbackBookSummary({
+  title,
+  subtitle,
+  authors,
+  publishedYear,
+  isbn13,
+}: {
+  title: string;
+  subtitle?: string;
+  authors: string[];
+  publishedYear: string | number;
+  isbn13?: string;
+}): string {
+  const validAuthors = authors.filter((author) => author && author !== "Author Unknown");
+  const authorPhrase = validAuthors.length > 0 ? ` by ${validAuthors.join(", ")}` : "";
+  const yearPhrase =
+    typeof publishedYear === "number" || /^\d{4}$/.test(String(publishedYear))
+      ? ` (published ${publishedYear})`
+      : "";
+  const subtitlePhrase = subtitle ? `: ${subtitle.replace(/\.+$/, "")}` : "";
+  const isbnPhrase = isbn13 ? ` Cataloged under ISBN ${isbn13}.` : "";
+  return `${title}${subtitlePhrase} is a book${authorPhrase}${yearPhrase}.${isbnPhrase} Explore reader ratings, reviews, and lists for this title on Scripd.`;
 }

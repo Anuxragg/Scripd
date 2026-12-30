@@ -249,3 +249,226 @@ func normalizeISBN13(value string) string {
 	}
 	return isbn
 }
+
+// Lookup retrieves a book description from Open Library edition/work JSON or search results.
+func (p *OpenLibrary) Lookup(ctx context.Context, lookup book.DescriptionLookup) (book.DescriptionResult, error) {
+	base := p.baseURL()
+
+	if isbn := normalizeISBN13(lookup.ISBN13); isbn != "" {
+		if desc, err := p.lookupByISBN(ctx, base, isbn); err == nil && isUsefulSummary(desc) {
+			return book.DescriptionResult{Description: desc, Source: "open_library"}, nil
+		}
+	}
+
+	docs, err := p.searchSummaryCandidates(ctx, lookup)
+	if err != nil {
+		return book.DescriptionResult{}, err
+	}
+
+	var firstSentenceFallback string
+	for _, doc := range docs {
+		if !matchesCandidateBook(lookup, doc.Title, doc.AuthorNames) {
+			continue
+		}
+		if keyMatches := workKeyPattern.FindStringSubmatch(strings.TrimSpace(doc.Key)); len(keyMatches) == 2 {
+			if desc := p.fetchWorkDescription(ctx, base+"/works/"+keyMatches[1]+".json"); isUsefulSummary(desc) {
+				return book.DescriptionResult{Description: desc, Source: "open_library"}, nil
+			}
+		}
+		if firstSentenceFallback == "" && len(doc.FirstSentence) > 0 {
+			if candidate := cleanSummaryText(doc.FirstSentence[0]); isUsefulSummary(candidate) {
+				firstSentenceFallback = candidate
+			}
+		}
+	}
+	if firstSentenceFallback != "" {
+		return book.DescriptionResult{Description: firstSentenceFallback, Source: "open_library"}, nil
+	}
+	return book.DescriptionResult{Source: "open_library"}, nil
+}
+
+type openLibSummaryDoc struct {
+	Key           string   `json:"key"`
+	Title         string   `json:"title"`
+	AuthorNames   []string `json:"author_name"`
+	CoverID       *int     `json:"cover_i"`
+	FirstSentence []string `json:"first_sentence"`
+}
+
+// LookupCover resolves an Open Library cover URL by ISBN or matching work search.
+func (p *OpenLibrary) LookupCover(ctx context.Context, lookup book.DescriptionLookup) (string, error) {
+	base := p.baseURL()
+
+	if isbn := normalizeISBN13(lookup.ISBN13); isbn != "" {
+		body, status, err := p.getJSON(ctx, fmt.Sprintf("%s/isbn/%s.json", base, url.PathEscape(isbn)))
+		if err == nil && status == http.StatusOK {
+			var edition struct {
+				Covers []int `json:"covers"`
+			}
+			if jsonErr := json.Unmarshal(body, &edition); jsonErr == nil {
+				for _, cid := range edition.Covers {
+					if cid > 0 {
+						return fmt.Sprintf("https://covers.openlibrary.org/b/id/%d-M.jpg?default=false", cid), nil
+					}
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(lookup.Title) == "" {
+		return "", book.ErrCoverUnavailable
+	}
+	docs, err := p.searchSummaryCandidates(ctx, lookup)
+	if err != nil {
+		return "", err
+	}
+	for _, doc := range docs {
+		if !matchesCandidateBook(lookup, doc.Title, doc.AuthorNames) {
+			continue
+		}
+		if doc.CoverID != nil && *doc.CoverID > 0 {
+			return fmt.Sprintf("https://covers.openlibrary.org/b/id/%d-M.jpg?default=false", *doc.CoverID), nil
+		}
+	}
+	return "", book.ErrCoverUnavailable
+}
+
+func (p *OpenLibrary) baseURL() string {
+	parsed, err := url.Parse(p.endpoint)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "https://openlibrary.org"
+	}
+	return parsed.Scheme + "://" + parsed.Host
+}
+
+func (p *OpenLibrary) lookupByISBN(ctx context.Context, base, isbn string) (string, error) {
+	body, status, err := p.getJSON(ctx, fmt.Sprintf("%s/isbn/%s.json", base, url.PathEscape(isbn)))
+	if err != nil || status != http.StatusOK {
+		return "", err
+	}
+	var edition struct {
+		Description json.RawMessage `json:"description"`
+		Works       []struct {
+			Key string `json:"key"`
+		} `json:"works"`
+	}
+	if err := json.Unmarshal(body, &edition); err != nil {
+		return "", err
+	}
+	if desc := extractOpenLibraryDescription(edition.Description); isUsefulSummary(desc) {
+		return desc, nil
+	}
+	for _, w := range edition.Works {
+		if matches := workKeyPattern.FindStringSubmatch(strings.TrimSpace(w.Key)); len(matches) == 2 {
+			if desc := p.fetchWorkDescription(ctx, base+"/works/"+matches[1]+".json"); isUsefulSummary(desc) {
+				return desc, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func (p *OpenLibrary) searchSummaryCandidates(ctx context.Context, lookup book.DescriptionLookup) ([]openLibSummaryDoc, error) {
+	parsedURL, err := url.Parse(p.endpoint)
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		parsedURL, _ = url.Parse(defaultOpenLibraryURL)
+	}
+	params := parsedURL.Query()
+	titleQuery := stripTitleSubtitle(lookup.Title)
+	if titleQuery == "" {
+		titleQuery = lookup.Title
+	}
+	params.Set("title", escapeSolrQuery(titleQuery))
+	if len(lookup.Authors) > 0 && strings.TrimSpace(lookup.Authors[0]) != "" {
+		params.Set("author", escapeSolrQuery(lookup.Authors[0]))
+	}
+	params.Set("limit", "5")
+	params.Set("fields", "key,title,author_name,cover_i,first_sentence")
+	parsedURL.RawQuery = params.Encode()
+
+	body, status, err := p.getJSON(ctx, parsedURL.String())
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("open library summary search returned status %d", status)
+	}
+	var payload struct {
+		Docs []openLibSummaryDoc `json:"docs"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode Open Library summary search: %w", err)
+	}
+	return payload.Docs, nil
+}
+
+func (p *OpenLibrary) fetchWorkDescription(ctx context.Context, endpoint string) string {
+	body, status, err := p.getJSON(ctx, endpoint)
+	if err != nil || status != http.StatusOK {
+		return ""
+	}
+	var work struct {
+		Description   json.RawMessage `json:"description"`
+		FirstSentence json.RawMessage `json:"first_sentence"`
+	}
+	if err := json.Unmarshal(body, &work); err != nil {
+		return ""
+	}
+	if desc := extractOpenLibraryDescription(work.Description); isUsefulSummary(desc) {
+		return desc
+	}
+	if fs := extractOpenLibraryDescription(work.FirstSentence); isUsefulSummary(fs) {
+		return fs
+	}
+	return ""
+}
+
+func (p *OpenLibrary) getJSON(ctx context.Context, endpoint string) ([]byte, int, error) {
+	select {
+	case p.requests <- struct{}{}:
+		defer func() { <-p.requests }()
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", openLibraryUserAgent)
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maximumResponseBytes+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(body) > maximumResponseBytes {
+		return nil, 0, errors.New("open library response exceeded the size limit")
+	}
+	return body, resp.StatusCode, nil
+}
+
+func extractOpenLibraryDescription(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return cleanSummaryText(asString)
+	}
+	var asObj struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &asObj); err == nil {
+		return cleanSummaryText(asObj.Value)
+	}
+	return ""
+}

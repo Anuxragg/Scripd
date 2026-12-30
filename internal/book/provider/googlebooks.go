@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +15,6 @@ import (
 )
 
 const googleBooksEndpoint = "https://www.googleapis.com/books/v1/volumes"
-
-var (
-	googleScriptStylePattern = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
-	googleTagPattern         = regexp.MustCompile(`<[^>]*>`)
-	googleWhitespacePattern  = regexp.MustCompile(`\s+`)
-	googleNonWordPattern     = regexp.MustCompile(`[^a-z0-9]+`)
-)
 
 type GoogleBooks struct {
 	client *http.Client
@@ -56,21 +47,33 @@ func (p *GoogleBooks) Lookup(ctx context.Context, lookup book.DescriptionLookup)
 		}
 	}
 
-	query := "intitle:\"" + escapeGoogleQuery(lookup.Title) + "\""
-	if len(lookup.Authors) > 0 && strings.TrimSpace(lookup.Authors[0]) != "" {
-		query += " inauthor:\"" + escapeGoogleQuery(lookup.Authors[0]) + "\""
+	titleQueries := []string{lookup.Title}
+	if base := stripTitleSubtitle(lookup.Title); base != "" && !strings.EqualFold(base, strings.TrimSpace(lookup.Title)) {
+		titleQueries = append(titleQueries, base)
 	}
-	items, err := p.search(ctx, query)
-	if err != nil {
-		return book.DescriptionResult{}, err
-	}
-	for _, item := range items {
-		if !matchesBook(lookup, item.VolumeInfo) {
+
+	var lastErr error
+	for _, candidateTitle := range titleQueries {
+		query := `intitle:"` + escapeGoogleQuery(candidateTitle) + `"`
+		if len(lookup.Authors) > 0 && strings.TrimSpace(lookup.Authors[0]) != "" {
+			query += ` inauthor:"` + escapeGoogleQuery(lookup.Authors[0]) + `"`
+		}
+		items, err := p.search(ctx, query)
+		if err != nil {
+			lastErr = err
 			continue
 		}
-		if description := cleanDescription(item.VolumeInfo.Description); description != "" {
-			return book.DescriptionResult{Description: description, Source: "google_books"}, nil
+		for _, item := range items {
+			if !matchesBook(lookup, item.VolumeInfo) {
+				continue
+			}
+			if description := cleanDescription(item.VolumeInfo.Description); isUsefulSummary(description) {
+				return book.DescriptionResult{Description: description, Source: "google_books"}, nil
+			}
 		}
+	}
+	if lastErr != nil {
+		return book.DescriptionResult{}, lastErr
 	}
 
 	return book.DescriptionResult{Source: "google_books"}, nil
@@ -99,20 +102,32 @@ func (p *GoogleBooks) LookupCover(ctx context.Context, lookup book.DescriptionLo
 	if strings.TrimSpace(lookup.Title) == "" {
 		return "", book.ErrCoverUnavailable
 	}
-	query := "intitle:\"" + escapeGoogleQuery(lookup.Title) + "\""
-	if len(lookup.Authors) > 0 && strings.TrimSpace(lookup.Authors[0]) != "" {
-		query += " inauthor:\"" + escapeGoogleQuery(lookup.Authors[0]) + "\""
+	titleQueries := []string{lookup.Title}
+	if base := stripTitleSubtitle(lookup.Title); base != "" && !strings.EqualFold(base, strings.TrimSpace(lookup.Title)) {
+		titleQueries = append(titleQueries, base)
 	}
-	items, err := p.search(ctx, query)
-	if err != nil {
-		return "", err
-	}
-	for _, item := range items {
-		if matchesBook(lookup, item.VolumeInfo) {
-			if coverURL := googleVolumeCover(item); coverURL != "" {
-				return coverURL, nil
+
+	var lastErr error
+	for _, candidateTitle := range titleQueries {
+		query := `intitle:"` + escapeGoogleQuery(candidateTitle) + `"`
+		if len(lookup.Authors) > 0 && strings.TrimSpace(lookup.Authors[0]) != "" {
+			query += ` inauthor:"` + escapeGoogleQuery(lookup.Authors[0]) + `"`
+		}
+		items, err := p.search(ctx, query)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		for _, item := range items {
+			if matchesBook(lookup, item.VolumeInfo) {
+				if coverURL := googleVolumeCover(item); coverURL != "" {
+					return coverURL, nil
+				}
 			}
 		}
+	}
+	if lastErr != nil {
+		return "", lastErr
 	}
 
 	return "", book.ErrCoverUnavailable
@@ -344,24 +359,7 @@ func secureImageURL(value string) string {
 }
 
 func matchesBook(lookup book.DescriptionLookup, volume googleVolumeInfo) bool {
-	wantedTitle := normalizeTitle(lookup.Title)
-	gotTitle := normalizeTitle(volume.Title)
-	if wantedTitle == "" || gotTitle == "" || !similarTitle(wantedTitle, gotTitle) {
-		return false
-	}
-	if len(lookup.Authors) == 0 {
-		return wantedTitle == gotTitle
-	}
-	for _, wanted := range lookup.Authors {
-		wanted = normalizeTitle(wanted)
-		for _, got := range volume.Authors {
-			got = normalizeTitle(got)
-			if wanted != "" && got != "" && (wanted == got || strings.Contains(wanted, got) || strings.Contains(got, wanted)) {
-				return true
-			}
-		}
-	}
-	return false
+	return matchesCandidateBook(lookup, volume.Title, volume.Authors)
 }
 
 func similarTitle(a, b string) bool {
@@ -373,10 +371,6 @@ func similarTitle(a, b string) bool {
 		shorter, longer = longer, shorter
 	}
 	return strings.HasPrefix(longer, shorter+" ") && len(longer)-len(shorter) <= 48
-}
-
-func normalizeTitle(value string) string {
-	return strings.TrimSpace(googleWhitespacePattern.ReplaceAllString(googleNonWordPattern.ReplaceAllString(strings.ToLower(value), " "), " "))
 }
 
 func normalizeISBN(value string) string {
@@ -394,16 +388,7 @@ func escapeGoogleQuery(value string) string {
 }
 
 func cleanDescription(value string) string {
-	value = html.UnescapeString(value)
-	value = googleScriptStylePattern.ReplaceAllString(value, " ")
-	value = googleTagPattern.ReplaceAllString(value, " ")
-	value = googleWhitespacePattern.ReplaceAllString(value, " ")
-	value = strings.TrimSpace(value)
-	runes := []rune(value)
-	if len(runes) > 20000 {
-		value = string(runes[:20000])
-	}
-	return value
+	return cleanSummaryText(value)
 }
 
 func cleanAuthors(raw []string) []string {

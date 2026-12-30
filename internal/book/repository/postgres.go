@@ -38,7 +38,7 @@ DO UPDATE SET
     authors = CASE WHEN cardinality(EXCLUDED.authors) > 0 THEN EXCLUDED.authors ELSE books.authors END,
     cover_url = COALESCE(EXCLUDED.cover_url, books.cover_url),
     published_year = COALESCE(EXCLUDED.published_year, books.published_year),
-    description = COALESCE(books.description, EXCLUDED.description),
+    description = COALESCE(NULLIF(books.description, ''), NULLIF(EXCLUDED.description, '')),
     raw_metadata = EXCLUDED.raw_metadata,
     metadata_synced_at = now(),
     updated_at = now()
@@ -152,7 +152,7 @@ func (p *Postgres) updateExternalRow(ctx context.Context, id, coverURL string, p
 		UPDATE books
 		SET cover_url = COALESCE(NULLIF($2, ''), cover_url),
 		    published_year = COALESCE($3, published_year),
-		    description = COALESCE(description, NULLIF($4, '')),
+		    description = COALESCE(NULLIF(description, ''), NULLIF($4, '')),
 		    isbn13 = COALESCE(isbn13, NULLIF($5, '')),
 		    metadata_synced_at = now(),
 		    updated_at = now()
@@ -205,6 +205,79 @@ func (p *Postgres) GetByID(ctx context.Context, id string) (book.Book, error) {
 		return book.Book{}, fmt.Errorf("get book by ID: %w", err)
 	}
 	return result, nil
+}
+
+// FindStoredDescription looks up a non-empty description already persisted on the books table.
+func (p *Postgres) FindStoredDescription(ctx context.Context, lookup book.DescriptionLookup) (string, error) {
+	if lookup.ISBN13 != "" {
+		var desc string
+		err := p.pool.QueryRow(ctx, `
+			SELECT description
+			FROM books
+			WHERE isbn13 = $1 AND NULLIF(trim(description), '') IS NOT NULL
+			LIMIT 1
+		`, lookup.ISBN13).Scan(&desc)
+		if err == nil && strings.TrimSpace(desc) != "" {
+			return strings.TrimSpace(desc), nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", fmt.Errorf("find stored book description by ISBN: %w", err)
+		}
+	}
+
+	var desc string
+	firstAuthor := ""
+	if len(lookup.Authors) > 0 {
+		firstAuthor = strings.TrimSpace(lookup.Authors[0])
+	}
+	err := p.pool.QueryRow(ctx, `
+		SELECT description
+		FROM books
+		WHERE lower(title) = lower($1)
+		  AND ($2 = '' OR EXISTS (SELECT 1 FROM unnest(authors) AS a WHERE lower(a) = lower($2)))
+		  AND NULLIF(trim(description), '') IS NOT NULL
+		LIMIT 1
+	`, lookup.Title, firstAuthor).Scan(&desc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("find stored book description by title: %w", err)
+	}
+	return strings.TrimSpace(desc), nil
+}
+
+// BackfillDescription saves a resolved non-empty summary onto matching catalog rows missing one.
+func (p *Postgres) BackfillDescription(ctx context.Context, lookup book.DescriptionLookup, description string) error {
+	description = strings.TrimSpace(description)
+	if description == "" {
+		return nil
+	}
+	if lookup.ISBN13 != "" {
+		if _, err := p.pool.Exec(ctx, `
+			UPDATE books
+			SET description = $2, updated_at = now()
+			WHERE isbn13 = $1 AND NULLIF(trim(description), '') IS NULL
+		`, lookup.ISBN13, description); err != nil {
+			return fmt.Errorf("backfill book description by ISBN: %w", err)
+		}
+	}
+	firstAuthor := ""
+	if len(lookup.Authors) > 0 {
+		firstAuthor = strings.TrimSpace(lookup.Authors[0])
+	}
+	if lookup.Title != "" {
+		if _, err := p.pool.Exec(ctx, `
+			UPDATE books
+			SET description = $1, updated_at = now()
+			WHERE lower(title) = lower($2)
+			  AND ($3 = '' OR EXISTS (SELECT 1 FROM unnest(authors) AS a WHERE lower(a) = lower($3)))
+			  AND NULLIF(trim(description), '') IS NULL
+		`, description, lookup.Title, firstAuthor); err != nil {
+			return fmt.Errorf("backfill book description by title: %w", err)
+		}
+	}
+	return nil
 }
 
 func (p *Postgres) GetDescriptionCache(ctx context.Context, lookupKey string) (book.DescriptionCacheEntry, bool, error) {
